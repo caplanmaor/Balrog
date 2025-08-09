@@ -1,9 +1,11 @@
-import React, { useMemo, useEffect } from 'react';
+import React, { useMemo, useEffect, useState } from 'react';
 import { useTable, useSortBy, useFilters, usePagination } from 'react-table';
 import { Field, QueryBuilder, RuleGroupType } from 'react-querybuilder';
 import 'react-querybuilder/dist/query-builder.css';
 import './App.css';
 import { useSecurityStore } from './store/securityStore';
+import { useChatStore } from './store/chatStore';
+import ChatView from './components/ChatView';
 
 function App() {
   // Get state and actions from Zustand store
@@ -26,11 +28,32 @@ function App() {
     toggleSidebar,
     toggleQueryBuilder
   } = useSecurityStore();
+
+  // State to force QueryBuilder remount
+  const [queryBuilderKey, setQueryBuilderKey] = useState(0);
+
+  // Get chat store actions
+  const { sendMessage, clearMessages, setQueryUpdateCallback } = useChatStore();
   
   // Initialize dark mode on component mount
   useEffect(() => {
     initializeDarkMode();
   }, [initializeDarkMode]);
+
+  // Set up chat query update callback
+  useEffect(() => {
+    setQueryUpdateCallback((newQuery) => {
+      console.log('🔄 Updating QueryBuilder from chat:', newQuery);
+      setQuery(newQuery);
+      // Force QueryBuilder to remount to reflect new state
+      setQueryBuilderKey(prev => prev + 1);
+    });
+  }, [setQueryUpdateCallback, setQuery]);
+
+  // Debug query changes
+  useEffect(() => {
+    console.log('📊 Query state updated:', query);
+  }, [query]);
 
   // Custom cell renderers for modern table styling
   const StatusCell = ({ value }) => {
@@ -89,24 +112,24 @@ function App() {
   // Query builder fields for security analysis
   const fields = [
     { name: 'month', label: 'Month', valueEditorType: 'select', values: [
-      { name: 'january', label: 'January' },
-      { name: 'february', label: 'February' },
-      { name: 'march', label: 'March' },
-      { name: 'april', label: 'April' },
-      { name: 'may', label: 'May' },
-      { name: 'june', label: 'June' },
-      { name: 'july', label: 'July' },
-      { name: 'august', label: 'August' },
-      { name: 'september', label: 'September' },
-      { name: 'october', label: 'October' },
-      { name: 'november', label: 'November' },
-      { name: 'december', label: 'December' }
+      { name: '1', label: 'January' },
+      { name: '2', label: 'February' },
+      { name: '3', label: 'March' },
+      { name: '4', label: 'April' },
+      { name: '5', label: 'May' },
+      { name: '6', label: 'June' },
+      { name: '7', label: 'July' },
+      { name: '8', label: 'August' },
+      { name: '9', label: 'September' },
+      { name: '10', label: 'October' },
+      { name: '11', label: 'November' },
+      { name: '12', label: 'December' }
     ]},
     { name: 'severity', label: 'Severity', valueEditorType: 'select', values: [
-      { name: 'low', label: 'Low' },
-      { name: 'medium', label: 'Medium' },
-      { name: 'high', label: 'High' },
-      { name: 'critical', label: 'Critical' }
+      { name: 'Low', label: 'Low' },
+      { name: 'Medium', label: 'Medium' },
+      { name: 'High', label: 'High' },
+      { name: 'Critical', label: 'Critical' }
     ]},
     { name: 'service', label: 'Service', valueEditorType: 'select', values: [
       { name: 's3_bucket', label: 'S3 Bucket' },
@@ -126,10 +149,10 @@ function App() {
       { name: 'sendgrid_api', label: 'SendGrid API' }
     ]},
     { name: 'status', label: 'Status', valueEditorType: 'select', values: [
-      { name: 'open', label: 'Open' },
-      { name: 'resolved', label: 'Resolved' },
-      { name: 'investigating', label: 'Investigating' },
-      { name: 'closed', label: 'Closed' }
+      { name: 'Open', label: 'Open' },
+      { name: 'Resolved', label: 'Resolved' },
+      { name: 'Investigating', label: 'Investigating' },
+      { name: 'Closed', label: 'Closed' }
     ]},
     { name: 'issue_type', label: 'Issue Type', valueEditorType: 'text' }
   ];
@@ -207,13 +230,15 @@ function App() {
     usePagination
   );
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     if (!prompt.trim()) return;
     
-    console.log('Security prompt submitted:', prompt);
-    console.log('Current query:', query);
+    const userMessage = prompt.trim();
     clearPrompt();
+    
+    // Send message through chat system
+    await sendMessage(userMessage);
   };
 
   const handleKeyPress = (e) => {
@@ -233,7 +258,10 @@ function App() {
           </div>
           <button 
             className="new-chat-btn"
-            onClick={clearPrompt}
+            onClick={() => {
+              clearPrompt();
+              clearMessages();
+            }}
           >
             <span className="icon">+</span>
             New chat
@@ -326,9 +354,9 @@ function App() {
         </div>
 
         {/* Central Input Section */}
-        <div className="central-input-section compact-input-section">
+        <div className="central-input-section compact-input-section with-chat">
           <form onSubmit={handleSubmit} className="input-form">
-            <div className="input-container">
+            <div className="input-container chat-mode">
               <input
                 type="text"
                 value={prompt}
@@ -345,6 +373,9 @@ function App() {
             </div>
           </form>
         </div>
+
+        {/* Chat View Section */}
+        <ChatView />
 
         {/* Query Builder Section */}
         <div className={`querybuilder-section${queryBuilderOpen ? ' open' : ' closed'}`}>
@@ -381,10 +412,14 @@ function App() {
               <div className="querybuilder-container">
                 <div onClick={(e) => e.stopPropagation()}>
                   <QueryBuilder
+                    key={`querybuilder-${queryBuilderKey}`}
                     fields={fields}
                     query={query}
                     onQueryChange={setQuery}
                     addRuleToNewGroups={true}
+                    controlClassnames={{
+                      queryBuilder: 'queryBuilder'
+                    }}
                   />
                 </div>
                 <div className="querybuilder-close-bottom">
@@ -407,36 +442,47 @@ function App() {
             <div className="table-wrapper">
               <table {...getTableProps()} className="react-table">
                 <thead>
-                  {headerGroups.map(headerGroup => (
-                    <tr {...headerGroup.getHeaderGroupProps()}>
-                      {headerGroup.headers.map(column => (
-                        <th
-                          {...column.getHeaderProps(column.getSortByToggleProps())}
-                          className={column.isSorted ? (column.isSortedDesc ? 'sort-desc' : 'sort-asc') : ''}
-                        >
-                          {column.render('Header')}
-                          <span className="sort-indicator">
-                            {column.isSorted
-                              ? column.isSortedDesc
-                                ? ' ▼'
-                                : ' ▲'
-                              : ''}
-                          </span>
-                        </th>
-                      ))}
-                    </tr>
-                  ))}
+                  {headerGroups.map(headerGroup => {
+                    const { key: headerGroupKey, ...headerGroupProps } = headerGroup.getHeaderGroupProps();
+                    return (
+                      <tr key={headerGroupKey} {...headerGroupProps}>
+                        {headerGroup.headers.map(column => {
+                          const { key: headerKey, ...headerProps } = column.getHeaderProps(column.getSortByToggleProps());
+                          return (
+                            <th
+                              key={headerKey}
+                              {...headerProps}
+                              className={column.isSorted ? (column.isSortedDesc ? 'sort-desc' : 'sort-asc') : ''}
+                            >
+                              {column.render('Header')}
+                              <span className="sort-indicator">
+                                {column.isSorted
+                                  ? column.isSortedDesc
+                                    ? ' ▼'
+                                    : ' ▲'
+                                  : ''}
+                              </span>
+                            </th>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })}
                 </thead>
                 <tbody {...getTableBodyProps()}>
                   {page.map(row => {
                     prepareRow(row);
+                    const { key: rowKey, ...rowProps } = row.getRowProps();
                     return (
-                      <tr {...row.getRowProps()}>
-                        {row.cells.map(cell => (
-                          <td {...cell.getCellProps()}>
-                            {cell.render('Cell')}
-                          </td>
-                        ))}
+                      <tr key={rowKey} {...rowProps}>
+                        {row.cells.map(cell => {
+                          const { key: cellKey, ...cellProps } = cell.getCellProps();
+                          return (
+                            <td key={cellKey} {...cellProps}>
+                              {cell.render('Cell')}
+                            </td>
+                          );
+                        })}
                       </tr>
                     );
                   })}

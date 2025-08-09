@@ -284,14 +284,10 @@ const mockSecurityData = [
   }
 ];
 
-// Helper function to get month from timestamp
+// Helper function to get month number from timestamp
 const getMonthFromTimestamp = (timestamp) => {
   const date = new Date(timestamp);
-  const monthNames = [
-    'january', 'february', 'march', 'april', 'may', 'june',
-    'july', 'august', 'september', 'october', 'november', 'december'
-  ];
-  return monthNames[date.getMonth()];
+  return (date.getMonth() + 1).toString(); // Return 1-12 as string
 };
 
 // Function to evaluate a single rule against a data item
@@ -311,14 +307,25 @@ const evaluateRule = (rule, item) => {
 
   if (!itemValue) return false;
 
-  // Convert to lowercase for comparison
-  const ruleValue = rule.value.toLowerCase();
-  const compareValue = itemValue.toLowerCase();
+  const operator = (rule.operator || '').trim();
 
-  switch (rule.operator) {
+  // String comparisons (case-insensitive)
+  const ruleValue = String(rule.value).toLowerCase();
+  const compareValue = String(itemValue).toLowerCase();
+
+  // Multi-value operators: in / notIn
+  if (operator === 'in' || operator === 'notIn') {
+    const values = ruleValue.split(',').map(v => v.trim());
+    const isIn = values.includes(compareValue);
+    return operator === 'in' ? isIn : !isIn;
+  }
+
+  switch (operator) {
     case '=':
+    case 'equals':
       return compareValue === ruleValue;
     case '!=':
+    case 'notEquals':
       return compareValue !== ruleValue;
     case 'contains':
       return compareValue.includes(ruleValue);
@@ -377,7 +384,7 @@ export const useSecurityStore = create((set, get) => {
       {
         field: 'month',
         operator: '=',
-        value: 'july'
+        value: '7'
       },
       {
         combinator: 'or',
@@ -385,12 +392,12 @@ export const useSecurityStore = create((set, get) => {
           {
             field: 'severity',
             operator: '=',
-            value: 'high'
+            value: 'High'
           },
           {
             field: 'severity',
             operator: '=',
-            value: 'medium'
+            value: 'Medium'
           }
         ]
       },

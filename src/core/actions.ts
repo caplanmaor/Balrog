@@ -1,0 +1,572 @@
+import { z } from 'zod';
+import type { Engine } from './engine.js';
+import { DEFAULT_TASK } from './engine.js';
+import {
+  actorLabel, BlockedError, type Identity, type MatchReplaceRule, type RequestRecord, type Scope, type SenderTab,
+} from './types.js';
+import { changedFields, fieldsOf, headText, looksText, parseRequest, prepareRaw, urlOf } from './httpText.js';
+import { inScope, SAFE_METHODS } from './scope.js';
+import { authHeadersOf, buildReplay, findObjectIds, judge, type Verdict } from './accessTester.js';
+import { DECODER_OPS, diffLines, peel, transform } from './decoder.js';
+
+const targetSchema = z.object({ scheme: z.enum(['http', 'https']), host: z.string().min(1), port: z.number().int().min(1).max(65535) });
+const scopeRule = z.object({ host: z.string().min(1), scheme: z.enum(['http', 'https']).optional(), port: z.number().int().optional(), pathPrefix: z.string().optional() });
+const none = z.object({});
+
+function bodyText(body: Buffer, mime: string | null, max: number): string {
+  if (!body.length) return '';
+  if (!looksText(body, mime)) return `[binary body, ${body.length} bytes]`;
+  const text = body.subarray(0, max).toString('utf8');
+  return body.length > max ? `${text}\n[truncated, ${body.length} bytes in total]` : text;
+}
+
+export const urlOfRecord = (r: Pick<RequestRecord, 'scheme' | 'host' | 'port' | 'path'>) =>
+  `${r.scheme}://${r.host}${r.port === (r.scheme === 'https' ? 443 : 80) ? '' : ':' + r.port}${r.path}`;
+
+/** Request and response as text, the same view the tester reads. */
+export function viewRequest(r: RequestRecord, maxBody = 200_000) {
+  const { reqHeaders, reqBody, respHeaders, respBody, rawRequest, ...summary } = r;
+  const request = rawRequest && looksText(rawRequest)
+    ? rawRequest.subarray(0, Math.max(maxBody, 8192)).toString('utf8')
+    : headText(`${r.method} ${r.path} HTTP/1.1`, reqHeaders) + '\r\n\r\n' + bodyText(reqBody, null, maxBody);
+  const response = r.status === null
+    ? ''
+    : headText(`HTTP/1.1 ${r.status}`, respHeaders) + '\r\n\r\n' + bodyText(respBody, r.mime, maxBody);
+  return { ...summary, url: urlOfRecord(r), request, response };
+}
+
+const tabView = (t: SenderTab) => {
+  const fields = fieldsOf(t.raw);
+  return { ...t, pinned: Object.fromEntries(t.pins.map((p) => [p, fields[p] ?? null])) };
+};
+
+function kvSetting<T>(e: Engine, key: string, value: T, topic: string) {
+  const previous = e.store.kvGet<unknown>(key, null);
+  e.store.kvSet(key, value);
+  e.changed(topic);
+  return { kind: 'kv', key, previous, topic };
+}
+
+/** A recorded request as editable HTTP/1.1 text, with its own authentication kept. */
+function replayText(r: RequestRecord): string {
+  return buildReplay(r, authHeadersOf(r.reqHeaders)).toString('utf8').replace(/\r\nConnection: close\r\n/, '\r\n');
+}
+
+export function registerActions(e: Engine) {
+  // ---------------------------------------------------------------- project
+  e.define({
+    name: 'project.info', tool: 'settings', effect: 'read', schema: none,
+    description: 'Project settings: whether permission to test was confirmed, and hosts passed through without interception.',
+    run: (e) => ({ result: { permissionConfirmed: e.store.kvGet('permissionConfirmed', false), passthroughHosts: e.store.kvGet<string[]>('passthroughHosts', []) } }),
+  });
+  e.define({
+    name: 'project.confirmPermission', tool: 'settings', effect: 'control', schema: none,
+    description: 'The tester confirms they have permission to test the targets in this project.',
+    run: (e) => { e.store.kvSet('permissionConfirmed', true); return {}; },
+  });
+  e.define({
+    name: 'project.setPassthrough', tool: 'settings', effect: 'setting', testerOnly: true, schema: z.object({ hosts: z.array(z.string()) }),
+    description: 'Hosts whose TLS is passed through untouched, for sites that break under interception. Takes effect when the proxy restarts. Tester only.',
+    run: async (e, p) => {
+      const undo = kvSetting(e, 'passthroughHosts', p.hosts, 'settings');
+      const proxy = e.services.proxy;
+      if (proxy?.status().running) { const port = proxy.status().port ?? undefined; await proxy.stop(); await proxy.start(port); }
+      return { undo };
+    },
+  });
+
+  // ---------------------------------------------------------------- scope and task control
+  e.define({
+    name: 'scope.get', tool: 'scope', effect: 'read', schema: none,
+    description: 'Read the scope rules. Agent requests outside scope are blocked.',
+    run: (e) => ({ result: { scope: e.scope, sensitive: e.sensitive } }),
+  });
+  e.define({
+    name: 'scope.set', tool: 'scope', effect: 'setting', testerOnly: true,
+    schema: z.object({ include: z.array(scopeRule), exclude: z.array(scopeRule).default([]) }),
+    description: 'Set the scope rules. Tester only.',
+    run: (e, p) => ({ undo: kvSetting<Scope>(e, 'scope', p, 'scope') }),
+  });
+  e.define({
+    name: 'scope.setSensitive', tool: 'scope', effect: 'setting', testerOnly: true,
+    schema: z.object({ patterns: z.array(z.string()) }),
+    description: 'Mark endpoints (regular expressions on the URL) as sensitive, so even GET requests ask for approval. Tester only.',
+    run: (e, p) => ({ undo: kvSetting(e, 'sensitive', p.patterns, 'scope') }),
+  });
+  e.define({
+    name: 'task.get', tool: 'agent', effect: 'read', schema: none,
+    description: 'Read the control mode, limits, usage, whether the tester has taken over, and the last hand-back note.',
+    run: (e) => ({ result: { ...e.task, lastHandBack: e.store.kvGet('lastHandBack', null) } }),
+  });
+  e.define({
+    name: 'task.setMode', tool: 'agent', effect: 'control',
+    schema: z.object({ mode: z.enum(['manual', 'assist', 'auto']) }),
+    description: 'Switch between Manual, Assist and Auto. Auto needs a scope and limits first.',
+    run: (e, p) => {
+      const t = e.task;
+      if (p.mode === 'auto') {
+        if (!e.scope.include.length) throw new BlockedError('Auto needs a scope. Add at least one in-scope host first.');
+        if (!t.limits) throw new BlockedError('Auto needs a request limit. Set the task limits first.');
+      }
+      e.task = { ...t, mode: p.mode };
+      return { detail: `${t.mode} -> ${p.mode}` };
+    },
+  });
+  e.define({
+    name: 'task.setLimits', tool: 'agent', effect: 'control',
+    schema: z.object({ maxRequests: z.number().int().min(1), maxRatePerSec: z.number().min(0.1).max(100), maxSpendUsd: z.number().min(0), resetUsage: z.boolean().default(false) }),
+    description: 'Set the maximum request count, request rate and model spend for the task.',
+    run: (e, p) => {
+      const t = e.task;
+      const { resetUsage, ...limits } = p;
+      e.task = { ...t, limits, used: resetUsage ? DEFAULT_TASK.used : t.used };
+      return {};
+    },
+  });
+  e.define({
+    name: 'task.takeOver', tool: 'agent', effect: 'control', schema: none,
+    description: 'Stop new agent requests at once. Every tab stays as it is.',
+    run: (e) => {
+      e.task = { ...e.task, takenOver: true, takeoverLogId: e.store.lastLogId() };
+      return {};
+    },
+  });
+  e.define({
+    name: 'task.handBack', tool: 'agent', effect: 'control',
+    schema: z.object({ note: z.string().default('') }),
+    description: 'Let the agent continue. It receives the list of what the tester changed and sent, plus an optional note.',
+    run: (e, p) => {
+      const t = e.task;
+      const changes = t.takeoverLogId === null ? [] : e.store.listLog({ author: 'tester', afterId: t.takeoverLogId, limit: 500 })
+        .filter((l) => l.outcome === 'ok' && !l.action.startsWith('task.'))
+        .reverse().map((l) => ({ action: l.action, params: l.params, detail: l.detail, ts: l.ts }));
+      const handBack = { ts: Date.now(), note: p.note, changes };
+      e.store.kvSet('lastHandBack', handBack);
+      e.task = { ...t, takenOver: false, takeoverLogId: null };
+      return { result: handBack, detail: `${changes.length} tester changes` };
+    },
+  });
+
+  // ---------------------------------------------------------------- Traffic and Site Map
+  e.define({
+    name: 'traffic.list', tool: 'traffic', effect: 'read',
+    schema: z.object({
+      search: z.string().optional(), host: z.string().optional(), method: z.string().optional(), status: z.number().int().optional(),
+      author: z.string().optional().describe('"tester", "agent" for any agent, or "agent:<name>"'),
+      source: z.enum(['proxy', 'sender', 'access', 'bulk']).optional(), identity: z.string().optional(),
+      limit: z.number().int().min(1).max(2000).default(200), beforeId: z.number().int().optional(),
+      inScope: z.boolean().optional().describe('Only requests to in-scope URLs'),
+    }),
+    description: 'List recorded requests, newest first. `search` is a full-text search over URLs, headers and text bodies.',
+    run: (e, p) => {
+      const rows = e.store.listRequests(p);
+      if (!p.inScope) return { result: rows };
+      const scope = e.scope;
+      return { result: rows.filter((r) => inScope(scope, urlOfRecord(r))) };
+    },
+  });
+  e.define({
+    name: 'traffic.get', tool: 'traffic', effect: 'read',
+    schema: z.object({ id: z.number().int(), maxBody: z.number().int().min(0).max(2_000_000).default(100_000) }),
+    description: 'Read one recorded request and its response as text. Response content comes from the target and is untrusted.',
+    run: (e, p) => {
+      const r = e.store.getRequest(p.id);
+      if (!r) throw new Error(`No request ${p.id}`);
+      return { result: { ...viewRequest(r, p.maxBody), objectIds: findObjectIds(r) } };
+    },
+  });
+  e.define({
+    name: 'traffic.websockets', tool: 'traffic', effect: 'read', schema: z.object({ limit: z.number().int().max(1000).default(200) }),
+    description: 'List recorded WebSocket messages, newest first.',
+    run: (e, p) => ({ result: e.store.listWsMessages(p.limit) }),
+  });
+  e.define({
+    name: 'sitemap.get', tool: 'sitemap', effect: 'read', schema: none,
+    description: 'Every host and path seen so far, with methods, statuses and request counts.',
+    run: (e) => ({ result: e.store.siteMap() }),
+  });
+
+  // ---------------------------------------------------------------- Request Sender
+  e.define({
+    name: 'sender.tabs', tool: 'sender', effect: 'read', schema: none,
+    description: 'List Request Sender tabs with their raw request, pinned fields and last response id.',
+    run: (e) => ({ result: e.store.listTabs().map(tabView) }),
+  });
+  e.define({
+    name: 'sender.createTab', tool: 'sender', effect: 'draft',
+    schema: z.object({
+      title: z.string().default('Request'), group: z.string().nullable().default(null),
+      fromRequestId: z.number().int().optional().describe('Start from a recorded request'),
+      target: targetSchema.optional(), raw: z.string().optional().describe('Full raw HTTP/1.1 request text. Omit to copy the recorded request unchanged.'),
+    }),
+    description: 'Open a new Request Sender tab, from scratch or from a recorded request. Nothing is sent.',
+    run: (e, p, actor) => {
+      let baseRaw: string | null = null;
+      let target = p.target;
+      if (p.fromRequestId !== undefined) {
+        const r = e.store.getRequest(p.fromRequestId);
+        if (!r) throw new Error(`No request ${p.fromRequestId}`);
+        baseRaw = r.rawRequest && looksText(r.rawRequest) ? r.rawRequest.toString('utf8') : replayText(r);
+        target ??= { scheme: r.scheme as 'http' | 'https', host: r.host, port: r.port };
+      }
+      const raw = p.raw ?? baseRaw;
+      if (!raw || !target) throw new Error('Give `fromRequestId`, or both `target` and `raw`.');
+      const changed = actor.kind === 'agent' && baseRaw ? changedFields(baseRaw, raw) : [];
+      const tab = e.store.createTab({ title: p.title, group: p.group, target, raw, author: actorLabel(actor), changed });
+      return { result: tabView(tab), detail: `tab ${tab.id}` };
+    },
+  });
+  e.define({
+    name: 'sender.updateTab', tool: 'sender', effect: 'draft',
+    schema: z.object({ id: z.number().int(), raw: z.string().optional(), target: targetSchema.optional(), title: z.string().optional(), group: z.string().nullable().optional() }),
+    description: 'Edit a tab. When the tester edits a field in a tab an agent worked on, that field is pinned; agents cannot change pinned fields.',
+    run: (e, p, actor) => {
+      const tab = e.store.getTab(p.id);
+      if (!tab) throw new Error(`No tab ${p.id}`);
+      const previous = { ...tab };
+      if (p.raw !== undefined && p.raw !== tab.raw) {
+        const diff = changedFields(tab.raw, p.raw);
+        if (actor.kind === 'agent') {
+          const hit = diff.filter((k) => tab.pins.includes(k));
+          if (hit.length) {
+            const fields = fieldsOf(tab.raw);
+            throw new BlockedError(`Pinned by the tester, keep these values: ${hit.map((k) => `${k} = ${fields[k] ?? '(absent)'}`).join('; ')}`);
+          }
+          tab.changed = diff;
+        } else if (tab.author.startsWith('agent:') || tab.changed.length) {
+          tab.pins = [...new Set([...tab.pins, ...diff])];
+        }
+        tab.raw = p.raw;
+      }
+      if (p.target) {
+        if (actor.kind === 'agent' && tab.pins.includes('target')) throw new BlockedError('The target is pinned by the tester.');
+        tab.target = p.target;
+      }
+      if (p.title !== undefined) tab.title = p.title;
+      if (p.group !== undefined) tab.group = p.group;
+      e.store.saveTab(tab);
+      return { result: tabView(tab), undo: { kind: 'tab', previous }, detail: `tab ${tab.id}` };
+    },
+  });
+  e.define({
+    name: 'sender.setPins', tool: 'sender', effect: 'setting', testerOnly: true,
+    schema: z.object({ id: z.number().int(), pins: z.array(z.string()) }),
+    description: 'Pin or unpin fields of a tab (method, path, target, query:<name>, header:<name>, body:<name>). Tester only.',
+    run: (e, p) => {
+      const tab = e.store.getTab(p.id);
+      if (!tab) throw new Error(`No tab ${p.id}`);
+      const previous = { ...tab };
+      tab.pins = p.pins;
+      e.store.saveTab(tab);
+      return { result: tabView(tab), undo: { kind: 'tab', previous } };
+    },
+  });
+  e.define({
+    name: 'sender.closeTab', tool: 'sender', effect: 'draft', schema: z.object({ id: z.number().int() }),
+    description: 'Close a Request Sender tab.',
+    run: (e, p, actor) => {
+      const tab = e.store.getTab(p.id);
+      if (!tab) throw new Error(`No tab ${p.id}`);
+      if (actor.kind === 'agent' && !tab.author.startsWith('agent:')) throw new BlockedError('Agents can only close tabs an agent opened.');
+      e.store.deleteTab(p.id);
+      return {};
+    },
+  });
+  const sendSchema = z.object({
+    tabId: z.number().int(), fixLineEndings: z.boolean().default(true), updateContentLength: z.boolean().default(true),
+    timeoutMs: z.number().int().min(100).max(300_000).default(30_000),
+  });
+  e.define({
+    name: 'sender.send', tool: 'sender', effect: 'network', schema: sendSchema,
+    description: 'Send a tab\'s request exactly as written and record the response. A sent request cannot be undone.',
+    targets: (e, p) => {
+      const tab = e.store.getTab(p.tabId);
+      if (!tab) throw new Error(`No tab ${p.tabId}`);
+      const req = parseRequest(tab.raw);
+      return [{ url: urlOf(tab.target, req.target), method: req.method }];
+    },
+    run: async (e, p, actor, reason) => {
+      const tab = e.store.getTab(p.tabId);
+      if (!tab) throw new Error(`No tab ${p.tabId}`);
+      const bytes = prepareRaw(tab.raw, p);
+      const { id, response } = await e.send(actor, { target: tab.target, bytes, source: 'sender', reason, timeoutMs: p.timeoutMs });
+      const fresh = e.store.getTab(p.tabId);
+      if (fresh) { fresh.lastRequestId = id; e.store.saveTab(fresh); }
+      return { result: viewRequest(e.store.getRequest(id)!, 100_000), detail: `request ${id}: ${response.status ?? response.error}` };
+    },
+  });
+
+  // ---------------------------------------------------------------- match and replace, intercept, proxy, browser
+  const ruleSchema = z.object({
+    id: z.string().optional(), enabled: z.boolean().default(true),
+    on: z.enum(['request-header', 'request-body', 'request-url', 'response-header', 'response-body']),
+    match: z.string().min(1), replace: z.string(), note: z.string().optional(),
+  });
+  e.define({
+    name: 'rules.list', tool: 'traffic', effect: 'read', schema: none,
+    description: 'List match and replace rules applied to proxied traffic.',
+    run: (e) => ({ result: e.store.kvGet<MatchReplaceRule[]>('rules', []) }),
+  });
+  e.define({
+    name: 'rules.save', tool: 'traffic', effect: 'setting', schema: ruleSchema,
+    description: 'Add or update a match and replace rule. Rules written by an agent are saved switched off until the tester enables them.',
+    run: (e, p, actor) => {
+      try { new RegExp(p.match); } catch (err) { throw new Error(`Invalid regular expression: ${(err as Error).message}`); }
+      const rules = e.store.kvGet<MatchReplaceRule[]>('rules', []);
+      const agent = actor.kind === 'agent';
+      const existing = rules.find((r) => r.id === p.id);
+      if (agent && existing && !existing.author.startsWith('agent:')) throw new BlockedError('Agents can only edit rules an agent drafted.');
+      const rule: MatchReplaceRule = {
+        ...p, id: p.id ?? `r${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}`, enabled: agent ? false : p.enabled, author: existing?.author ?? actorLabel(actor),
+      };
+      const next = existing ? rules.map((r) => (r.id === rule.id ? rule : r)) : [...rules, rule];
+      return { result: rule, undo: kvSetting(e, 'rules', next, 'traffic'), detail: agent ? 'drafted, switched off' : undefined };
+    },
+  });
+  e.define({
+    name: 'rules.remove', tool: 'traffic', effect: 'setting', testerOnly: true, schema: z.object({ id: z.string() }),
+    description: 'Remove a match and replace rule. Tester only.',
+    run: (e, p) => ({ undo: kvSetting(e, 'rules', e.store.kvGet<MatchReplaceRule[]>('rules', []).filter((r) => r.id !== p.id), 'traffic') }),
+  });
+  e.define({
+    name: 'intercept.get', tool: 'traffic', effect: 'read', schema: none,
+    description: 'Whether intercept is on, and the requests currently held.',
+    run: (e) => ({ result: { enabled: e.store.kvGet('intercept', false), queue: e.services.proxy?.interceptQueue() ?? [] } }),
+  });
+  e.define({
+    name: 'intercept.set', tool: 'traffic', effect: 'control', schema: z.object({ enabled: z.boolean() }),
+    description: 'Turn intercept on or off. Turning it off forwards everything held.',
+    run: (e, p) => {
+      e.store.kvSet('intercept', p.enabled);
+      if (!p.enabled) for (const q of (e.services.proxy?.interceptQueue() ?? []) as { id: string }[]) e.services.proxy!.resolveIntercept(q.id, 'forward');
+      e.changed('traffic');
+      return {};
+    },
+  });
+  e.define({
+    name: 'intercept.resolve', tool: 'traffic', effect: 'control',
+    schema: z.object({ id: z.string(), decision: z.enum(['forward', 'drop']), raw: z.string().optional() }),
+    description: 'Forward (optionally edited) or drop a held request.',
+    run: (e, p) => {
+      if (!e.services.proxy?.resolveIntercept(p.id, p.decision, p.raw)) throw new Error('That request is no longer held.');
+      return {};
+    },
+  });
+  e.define({
+    name: 'proxy.status', tool: 'traffic', effect: 'read', schema: none,
+    description: 'Whether the proxy is running, and on which port.',
+    run: (e) => ({ result: e.services.proxy?.status() ?? { running: false, port: null, caFingerprint: null, profilePorts: {} } }),
+  });
+  e.define({
+    name: 'proxy.start', tool: 'traffic', effect: 'control', schema: z.object({ port: z.number().int().optional() }),
+    description: 'Start the intercepting proxy.',
+    run: async (e, p) => { if (!e.services.proxy) throw new Error('No proxy in this build.'); await e.services.proxy.start(p.port); return { result: e.services.proxy.status() }; },
+  });
+  e.define({
+    name: 'proxy.stop', tool: 'traffic', effect: 'control', schema: none,
+    description: 'Stop the intercepting proxy.',
+    run: async (e) => { await e.services.proxy?.stop(); return {}; },
+  });
+  e.define({
+    name: 'browser.open', tool: 'browser', effect: 'control',
+    schema: z.object({ profile: z.string().regex(/^[\w -]{1,40}$/).default('User A'), url: z.string().url().optional() }),
+    description: 'Open an isolated Chrome profile already connected to the proxy. The certificate is trusted only in that window.',
+    run: async (e, p) => { if (!e.services.browser) throw new Error('No browser launcher in this build.'); return { result: await e.services.browser.open(p.profile, p.url) }; },
+  });
+
+  // ---------------------------------------------------------------- Access Tester
+  e.define({
+    name: 'access.identities', tool: 'access', effect: 'read', schema: none,
+    description: 'Test users (browser profiles), the hosts each is signed in to, and their owner markers.',
+    run: (e) => ({ result: Object.entries(e.identities).map(([name, id]) => ({ name, markers: id.markers, hosts: Object.fromEntries(Object.entries(id.auth).map(([h, a]) => [h, Object.keys(a)])) })) }),
+  });
+  e.define({
+    name: 'access.setIdentity', tool: 'access', effect: 'setting', testerOnly: true,
+    schema: z.object({ name: z.string().min(1), markers: z.array(z.string()).optional(), auth: z.record(z.string(), z.record(z.string(), z.string())).optional(), remove: z.boolean().optional() }),
+    description: 'Create or edit a test user: owner markers (strings only this user owns, such as their email) and, if not captured by the proxy, authentication headers per host. Tester only.',
+    run: (e, p) => {
+      const ids = { ...e.identities } as Record<string, Identity>;
+      if (p.remove) delete ids[p.name];
+      else ids[p.name] = { markers: p.markers ?? ids[p.name]?.markers ?? [], auth: p.auth ?? ids[p.name]?.auth ?? {} };
+      return { undo: kvSetting(e, 'identities', ids, 'access') };
+    },
+  });
+  e.define({
+    name: 'access.candidates', tool: 'access', effect: 'read',
+    schema: z.object({ owner: z.string(), host: z.string().optional(), includeUnsafe: z.boolean().default(false), limit: z.number().int().max(1000).default(300) }),
+    description: 'In-scope requests the owner made through the proxy, one per distinct method and URL, with the values that look like object IDs. These are the candidates for a two-user replay.',
+    run: (e, p) => {
+      const seen = new Set<string>();
+      const out = [];
+      const scope = e.scope;
+      for (const s of e.store.listRequests({ identity: p.owner, source: 'proxy', host: p.host, limit: 2000 })) {
+        const key = `${s.method} ${s.host}${s.path}`;
+        if (seen.has(key) || s.status === null || s.status >= 400) continue;
+        // Once a scope exists, only in-scope requests are offered, so a replay never reaches a third party by default.
+        if (scope.include.length && !inScope(scope, urlOfRecord(s))) continue;
+        seen.add(key);
+        const safe = SAFE_METHODS.has(s.method);
+        if (!safe && !p.includeUnsafe) continue;
+        if (s.mime && /^(image|font|video|audio)\/|css|javascript/.test(s.mime)) continue;
+        const ids = findObjectIds(e.store.getRequest(s.id)!);
+        out.push({ id: s.id, method: s.method, host: s.host, path: s.path, status: s.status, mime: s.mime, changesData: !safe, objectIds: ids });
+        if (out.length >= p.limit) break;
+      }
+      // Requests that name an object come first.
+      out.sort((a, b) => b.objectIds.length - a.objectIds.length);
+      return { result: out };
+    },
+  });
+  const runSchema = z.object({
+    requestIds: z.array(z.number().int()).min(1).max(500), owner: z.string(), other: z.string(),
+    includeUnsafe: z.boolean().default(false).describe('Also replay requests that may change data. Each replay can alter or delete real records.'),
+  });
+  const replayable = (e: Engine, p: z.infer<typeof runSchema>) =>
+    p.requestIds.map((id) => e.store.getRequest(id)).filter((r): r is RequestRecord => !!r && (p.includeUnsafe || SAFE_METHODS.has(r.method)));
+  e.define({
+    name: 'access.run', tool: 'access', effect: 'network', schema: runSchema,
+    description: 'Replay each request three ways: as the owner, as the other user and signed out. Fixed rules compare the responses. A finding is confirmed only when the other user receives data holding one of the owner\'s markers. Read requests only, unless includeUnsafe is set.',
+    targets: (e, p) => replayable(e, p).flatMap((r) => { const t = { url: urlOfRecord(r), method: r.method }; return [t, t, t]; }),
+    run: async (e, p, actor, reason) => {
+      const ids = e.identities;
+      const owner = ids[p.owner], other = ids[p.other];
+      if (!owner) throw new Error(`No test user "${p.owner}"`);
+      if (!other) throw new Error(`No test user "${p.other}"`);
+      const results: { requestId: number; method: string; url: string; verdict: Verdict; reasons: string[]; sends: Record<string, number>; findingId?: number }[] = [];
+      const records = replayable(e, p);
+      const skipped = p.requestIds.length - records.length;
+      for (const rec of records) {
+        const target = { scheme: rec.scheme as 'http' | 'https', host: rec.host, port: rec.port };
+        const url = urlOfRecord(rec);
+        const otherAuth = other.auth[rec.host];
+        if (!otherAuth) {
+          results.push({ requestId: rec.id, method: rec.method, url, verdict: 'skipped', reasons: [`${p.other} has not signed in to ${rec.host} through the proxy.`], sends: {} });
+          continue;
+        }
+        const ownerAuth = owner.auth[rec.host] ?? authHeadersOf(rec.reqHeaders);
+        const go = (auth: Record<string, string> | null, identity: string) =>
+          e.send(actor, { target, bytes: buildReplay(rec, auth), source: 'access', reason: reason ?? 'Access Tester replay', identity });
+        const a = await go(ownerAuth, p.owner);
+        const b = await go(otherAuth, p.other);
+        const anon = await go(null, 'signed out');
+        const j = judge(a.response, b.response, anon.response, owner.markers);
+        const sends = { owner: a.id, other: b.id, signedOut: anon.id };
+        const row: (typeof results)[number] = { requestId: rec.id, method: rec.method, url, verdict: j.verdict, reasons: j.reasons, sends };
+        if (j.verdict === 'confirmed' || j.verdict === 'needs_review') {
+          row.findingId = e.store.addFinding({
+            author: actorLabel(actor), kind: 'idor',
+            title: `${j.verdict === 'confirmed' ? 'Broken access control' : 'Possible broken access control'}: ${rec.method} ${rec.host}${rec.path.split('?')[0]}`,
+            status: j.verdict, proof: j.reasons.join(' '),
+            evidence: { owner: p.owner, other: p.other, sends, markersFound: j.markersFound, similarity: j.similarity, objectIds: findObjectIds(rec) },
+            requestIds: [a.id, b.id, anon.id],
+          });
+        }
+        results.push(row);
+      }
+      e.store.kvSet('access.lastRun', { ts: Date.now(), owner: p.owner, other: p.other, results, skippedUnsafe: skipped });
+      e.changed('findings', 'access');
+      const count = (v: Verdict) => results.filter((r) => r.verdict === v).length;
+      return {
+        result: { results, skippedUnsafe: skipped },
+        detail: `${results.length} replayed: ${count('confirmed')} confirmed, ${count('needs_review')} need review, ${count('enforced')} enforced, ${count('public')} public, ${count('skipped')} skipped`,
+      };
+    },
+  });
+  e.define({
+    name: 'access.lastRun', tool: 'access', effect: 'read', schema: none,
+    description: 'Results of the latest Access Tester run.',
+    run: (e) => ({ result: e.store.kvGet('access.lastRun', null) }),
+  });
+
+  // ---------------------------------------------------------------- findings
+  e.define({
+    name: 'findings.list', tool: 'findings', effect: 'read', schema: none,
+    description: 'All findings. `confirmed` means a fixed proof rule passed; `needs_review` means it did not.',
+    run: (e) => ({ result: e.store.listFindings() }),
+  });
+  e.define({
+    name: 'findings.get', tool: 'findings', effect: 'read', schema: z.object({ id: z.number().int() }),
+    description: 'One finding with every request and response pair behind it.',
+    run: (e, p) => {
+      const f = e.store.getFinding(p.id);
+      if (!f) throw new Error(`No finding ${p.id}`);
+      return { result: { ...f, requests: f.requestIds.map((id) => e.store.getRequest(id)).filter(Boolean).map((r) => viewRequest(r!, 50_000)) } };
+    },
+  });
+  e.define({
+    name: 'findings.setOpinion', tool: 'findings', effect: 'draft',
+    schema: z.object({ id: z.number().int(), opinion: z.string().min(1).max(4000) }),
+    description: 'Attach the agent\'s opinion to a finding. This never changes the finding\'s status: only proof does.',
+    run: (e, p, actor) => {
+      if (!e.store.getFinding(p.id)) throw new Error(`No finding ${p.id}`);
+      e.store.setFindingOpinion(p.id, `${actorLabel(actor)}: ${p.opinion}`);
+      e.changed('findings');
+      return {};
+    },
+  });
+
+  // ---------------------------------------------------------------- Decoder and Compare
+  e.define({
+    name: 'decoder.transform', tool: 'decoder', effect: 'read',
+    schema: z.object({ input: z.string(), ops: z.array(z.enum(DECODER_OPS)).min(1).max(20) }),
+    description: 'Apply encode, decode or hash steps in order.',
+    run: (_e, p) => {
+      const steps: { op: string; output: string }[] = [];
+      let cur = p.input;
+      for (const op of p.ops) { cur = transform(cur, op); steps.push({ op, output: cur }); }
+      return { result: { output: cur, steps } };
+    },
+  });
+  e.define({
+    name: 'decoder.peel', tool: 'decoder', effect: 'read', schema: z.object({ input: z.string() }),
+    description: 'Detect and remove nested encodings one layer at a time.',
+    run: (_e, p) => ({ result: peel(p.input) }),
+  });
+  e.define({
+    name: 'compare.diff', tool: 'compare', effect: 'read',
+    schema: z.object({ a: z.string().optional(), b: z.string().optional(), requestA: z.number().int().optional(), requestB: z.number().int().optional() }),
+    description: 'Line diff of two texts, or of the responses of two recorded requests.',
+    run: (e, p) => {
+      const resp = (id?: number) => { if (id === undefined) return undefined; const r = e.store.getRequest(id); if (!r) throw new Error(`No request ${id}`); return viewRequest(r).response; };
+      return { result: diffLines(p.a ?? resp(p.requestA) ?? '', p.b ?? resp(p.requestB) ?? '') };
+    },
+  });
+
+  // ---------------------------------------------------------------- history, undo, approvals
+  e.define({
+    name: 'history.list', tool: 'history', effect: 'read',
+    schema: z.object({ author: z.string().optional(), limit: z.number().int().max(1000).default(200) }),
+    description: 'The action log: who did what, when, why, and whether it was blocked or approved.',
+    run: (e, p) => ({ result: e.store.listLog(p) }),
+  });
+  e.define({
+    name: 'history.undo', tool: 'history', effect: 'control', schema: z.object({ logId: z.number().int() }),
+    description: 'Undo a setting change or a tab edit. Requests already sent to a target cannot be undone.',
+    run: (e, p) => {
+      const row = e.store.getUndo(p.logId);
+      if (!row) throw new Error(`No log entry ${p.logId}`);
+      if (!row.undo) throw new BlockedError(`${row.entry.action} cannot be undone.`);
+      if (row.entry.undone) throw new BlockedError('Already undone.');
+      if (row.undo.kind === 'kv') { e.store.kvSet(row.undo.key, row.undo.previous); e.changed(row.undo.topic); }
+      else if (row.undo.kind === 'tab') { e.store.saveTab(row.undo.previous); e.changed('sender'); }
+      e.store.markUndone(p.logId);
+      return { detail: `undid #${p.logId} ${row.entry.action}` };
+    },
+  });
+  e.define({
+    name: 'approvals.list', tool: 'agent', effect: 'read', schema: z.object({ status: z.enum(['pending', 'approved', 'denied', 'used']).optional() }),
+    description: 'Requests for approval and their status.',
+    run: (e, p) => ({ result: e.store.listApprovals(p.status) }),
+  });
+  e.define({
+    name: 'approvals.decide', tool: 'agent', effect: 'control', schema: z.object({ id: z.number().int(), approve: z.boolean() }),
+    description: 'Approve or deny an agent request that may change data.',
+    run: (e, p) => {
+      const a = e.store.getApproval(p.id);
+      if (!a || a.status !== 'pending') throw new Error('That approval is not pending.');
+      e.store.setApprovalStatus(p.id, p.approve ? 'approved' : 'denied');
+      e.changed('approvals');
+      return { detail: `${p.approve ? 'approved' : 'denied'} ${a.action} by ${a.author}` };
+    },
+  });
+}

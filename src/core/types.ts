@@ -1,0 +1,154 @@
+export type Actor = { kind: 'tester' } | { kind: 'agent'; name: string };
+export const TESTER: Actor = { kind: 'tester' };
+export const actorLabel = (a: Actor) => (a.kind === 'tester' ? 'tester' : `agent:${a.name}`);
+
+export type Mode = 'manual' | 'assist' | 'auto';
+export type HeaderPairs = [string, string][];
+
+export interface Target {
+  scheme: 'http' | 'https';
+  host: string;
+  port: number;
+}
+
+export interface ScopeRule {
+  /** Host glob, `*` matches any run of characters. e.g. `*.example.com` */
+  host: string;
+  scheme?: 'http' | 'https';
+  port?: number;
+  /** Path prefix, e.g. `/api/` */
+  pathPrefix?: string;
+}
+export interface Scope {
+  include: ScopeRule[];
+  exclude: ScopeRule[];
+}
+
+export interface TaskLimits {
+  maxRequests: number;
+  maxRatePerSec: number;
+  maxSpendUsd: number;
+}
+export interface TaskState {
+  mode: Mode;
+  limits: TaskLimits | null;
+  used: { requests: number; spendUsd: number };
+  takenOver: boolean;
+  /** Action-log id at the moment of take over; hand back reports tester actions after it. */
+  takeoverLogId: number | null;
+}
+
+export interface MatchReplaceRule {
+  id: string;
+  enabled: boolean;
+  on: 'request-header' | 'request-body' | 'request-url' | 'response-header' | 'response-body';
+  /** JavaScript regular expression source */
+  match: string;
+  replace: string;
+  note?: string;
+  author: string;
+}
+
+export interface Identity {
+  /** Strings that belong only to this user (email, account number, name). Proof of an IDOR needs one of these in the other user's response. */
+  markers: string[];
+  /** Latest authentication headers seen per host for this profile. */
+  auth: Record<string, Record<string, string>>;
+}
+
+export interface SenderTab {
+  id: number;
+  title: string;
+  group: string | null;
+  target: Target;
+  raw: string;
+  author: string;
+  /** Field keys (see fieldsOf) the tester pinned. Agents cannot change them. */
+  pins: string[];
+  /** Field keys the last agent edit changed, for highlighting. */
+  changed: string[];
+  lastRequestId: number | null;
+}
+
+export type Source = 'proxy' | 'sender' | 'access' | 'bulk';
+
+export interface RequestSummary {
+  id: number;
+  ts: number;
+  source: Source;
+  author: string;
+  reason: string | null;
+  identity: string | null;
+  method: string;
+  scheme: string;
+  host: string;
+  port: number;
+  path: string;
+  status: number | null;
+  respLength: number | null;
+  mime: string | null;
+  durationMs: number | null;
+  error: string | null;
+}
+
+export interface RequestRecord extends RequestSummary {
+  reqHeaders: HeaderPairs;
+  reqBody: Buffer;
+  respHeaders: HeaderPairs;
+  respBody: Buffer;
+  /** Exact bytes sent, when sent by Request Sender. */
+  rawRequest: Buffer | null;
+}
+
+export type Outcome = 'ok' | 'blocked' | 'needs_approval' | 'error';
+
+export interface LogEntry {
+  id: number;
+  ts: number;
+  author: string;
+  action: string;
+  tool: string;
+  params: unknown;
+  reason: string | null;
+  outcome: Outcome;
+  detail: string | null;
+  approvalId: number | null;
+  undoable: boolean;
+  undone: boolean;
+}
+
+export interface Approval {
+  id: number;
+  ts: number;
+  author: string;
+  action: string;
+  params: unknown;
+  reason: string | null;
+  why: string;
+  status: 'pending' | 'approved' | 'denied' | 'used';
+}
+
+export interface Finding {
+  id: number;
+  ts: number;
+  author: string;
+  kind: string;
+  title: string;
+  /** `confirmed` only when a fixed proof rule passed. `needs_review` otherwise. */
+  status: 'confirmed' | 'needs_review';
+  proof: string;
+  evidence: unknown;
+  requestIds: number[];
+  /** The agent's view, kept apart from the proof. */
+  agentOpinion: string | null;
+}
+
+export interface ActionResult<T = unknown> {
+  status: Outcome;
+  result?: T;
+  message?: string;
+  approvalId?: number;
+  logId?: number;
+}
+
+export class BlockedError extends Error {}

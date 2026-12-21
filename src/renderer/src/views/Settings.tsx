@@ -1,0 +1,122 @@
+import { useEffect, useState } from 'react';
+import { act, app, toast, useLive } from '../api';
+import type { ViewProps } from '../App';
+import { Pane } from './shared';
+
+/** One rule per line: `host`, `host:port`, `https://host/path-prefix`. `*` matches any run of characters in the host. */
+function parseRules(text: string) {
+  return text.split('\n').map((l) => l.trim()).filter(Boolean).map((line) => {
+    const m = /^(?:(https?):\/\/)?([^/:]+)(?::(\d+))?(\/.*)?$/.exec(line);
+    if (!m) return { host: line };
+    return { host: m[2], ...(m[1] ? { scheme: m[1] } : {}), ...(m[3] ? { port: Number(m[3]) } : {}), ...(m[4] ? { pathPrefix: m[4] } : {}) };
+  });
+}
+const showRules = (rules: any[]) => rules.map((r) => `${r.scheme ? r.scheme + '://' : ''}${r.host}${r.port ? ':' + r.port : ''}${r.pathPrefix ?? ''}`).join('\n');
+
+export function SettingsView(_p: ViewProps) {
+  const [scope] = useLive<any>(() => act('scope.get'), ['scope']);
+  const [task] = useLive<any>(() => act('task.get'), ['task']);
+  const [info] = useLive<any>(() => app('info'), ['proxy']);
+  const [project] = useLive<any>(() => act('project.info'), ['settings']);
+  const [agent, reloadAgent] = useLive<any>(() => app('agent.settings'), ['chat']);
+  const [tokens, reloadTokens] = useLive<any[]>(() => app('tokens.list'), []);
+
+  const [inc, setInc] = useState(''); const [exc, setExc] = useState(''); const [sens, setSens] = useState('');
+  useEffect(() => { if (scope) { setInc(showRules(scope.scope.include)); setExc(showRules(scope.scope.exclude)); setSens(scope.sensitive.join('\n')); } }, [scope]);
+  const [limits, setLimits] = useState({ maxRequests: 200, maxRatePerSec: 2, maxSpendUsd: 2 });
+  useEffect(() => { if (task?.limits) setLimits(task.limits); }, [task?.limits?.maxRequests, task?.limits?.maxRatePerSec, task?.limits?.maxSpendUsd]);
+  const [pass, setPass] = useState('');
+  useEffect(() => { if (project) setPass(project.passthroughHosts.join('\n')); }, [project]);
+  const [key, setKey] = useState(''); const [model, setModel] = useState(''); const [models, setModels] = useState<any[]>([]);
+  useEffect(() => { if (agent) setModel(agent.model); }, [agent?.model]);
+  const [client, setClient] = useState(''); const [fresh, setFresh] = useState<{ name: string; token: string } | null>(null);
+
+  const ok = (msg: string) => () => toast(msg);
+  const lines = (t: string) => t.split('\n').map((l) => l.trim()).filter(Boolean);
+
+  return (
+    <div className="settings">
+      <Pane title="Scope">
+        <p className="muted small">Agent requests outside scope are blocked in code, and agents cannot edit scope. One rule per line: <span className="mono">host</span>, <span className="mono">*.example.com</span>, <span className="mono">https://app.example.com/api/</span>. An empty list means nothing is in scope.</p>
+        <div className="split">
+          <label className="grow">In scope<textarea className="mono" rows={5} value={inc} onChange={(e) => setInc(e.target.value)} /></label>
+          <label className="grow">Never (wins over in scope)<textarea className="mono" rows={5} value={exc} onChange={(e) => setExc(e.target.value)} /></label>
+        </div>
+        <button className="btn primary" onClick={() => act('scope.set', { include: parseRules(inc), exclude: parseRules(exc) }).then(ok('Scope saved')).catch(() => {})}>Save scope</button>
+        <label>Sensitive endpoints: agents must ask before any request to these, including GET (regular expressions on the URL, one per line)
+          <textarea className="mono" rows={3} value={sens} placeholder="/logout&#10;/delete" onChange={(e) => setSens(e.target.value)} />
+        </label>
+        <button className="btn" onClick={() => act('scope.setSensitive', { patterns: lines(sens) }).then(ok('Saved')).catch(() => {})}>Save sensitive endpoints</button>
+      </Pane>
+
+      <Pane title="Task limits">
+        <p className="muted small">Auto cannot start without these. Requests that may change data still ask you first.</p>
+        <div className="row">
+          <label>Most agent requests<input type="number" value={limits.maxRequests} onChange={(e) => setLimits({ ...limits, maxRequests: Number(e.target.value) })} /></label>
+          <label>Requests per second<input type="number" step="0.5" value={limits.maxRatePerSec} onChange={(e) => setLimits({ ...limits, maxRatePerSec: Number(e.target.value) })} /></label>
+          <label>Model spend, USD<input type="number" step="0.5" value={limits.maxSpendUsd} onChange={(e) => setLimits({ ...limits, maxSpendUsd: Number(e.target.value) })} /></label>
+        </div>
+        <div className="row">
+          <button className="btn primary" onClick={() => act('task.setLimits', limits).then(ok('Limits saved')).catch(() => {})}>Save limits</button>
+          <button className="btn" onClick={() => act('task.setLimits', { ...limits, resetUsage: true }).then(ok('Usage reset')).catch(() => {})}>Save and reset usage</button>
+          {task && <span className="muted small">Used so far: {task.used.requests} requests, ${task.used.spendUsd.toFixed(4)}</span>}
+        </div>
+      </Pane>
+
+      <Pane title="Built-in agent">
+        <p className="muted small">Uses your own OpenRouter key, kept in the operating system credential store. Cookies, tokens and authorization headers are replaced with placeholders before anything goes to a model; other content of requests and responses, which may include personal data, is sent as it is.</p>
+        <div className="row">
+          <label className="grow">OpenRouter API key {agent?.hasKey && <span className="chip ok">saved</span>}
+            <input type="password" value={key} placeholder={agent?.hasKey ? 'Enter a new key to replace it' : 'sk-or-...'} onChange={(e) => setKey(e.target.value)} />
+          </label>
+          <button className="btn primary" disabled={!key} onClick={() => app('agent.setKey', key).then(() => { setKey(''); reloadAgent(); toast('Key saved'); }).catch((e) => toast(e.message))}>Save key</button>
+          {agent?.hasKey && <button className="btn" onClick={() => app('agent.setKey', '').then(reloadAgent)}>Remove</button>}
+        </div>
+        <div className="row">
+          <label className="grow">Model
+            <input className="mono" list="models" value={model} onChange={(e) => setModel(e.target.value)} onBlur={() => app('agent.setModel', model).then(reloadAgent)} />
+            <datalist id="models">{models.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}</datalist>
+          </label>
+          <button className="btn" onClick={() => app('agent.models').then(setModels).then(() => toast('Model list loaded. Type to search.')).catch((e) => toast(e.message))}>Load model list</button>
+        </div>
+      </Pane>
+
+      <Pane title="Outside agents (MCP)">
+        <p className="muted small">Agents such as Claude Code connect to <span className="mono">http://127.0.0.1:{info?.mcpPort ?? '...'}/mcp</span> with a bearer token. The server listens on this machine only. Each client gets its own token, shown once, which you can revoke.</p>
+        <div className="row">
+          <input placeholder="Client name, for example claude-code" value={client} onChange={(e) => setClient(e.target.value)} />
+          <button className="btn primary" disabled={!client.trim()} onClick={() => app('tokens.create', client).then((token) => { setFresh({ name: client, token }); setClient(''); reloadTokens(); }).catch((e) => toast(e.message))}>Create token</button>
+        </div>
+        {fresh && (
+          <div className="card">
+            <div>Token for <strong>{fresh.name}</strong>. Copy it now; it is not shown again.</div>
+            <pre className="http">{fresh.token}</pre>
+            <div className="muted small">Claude Code:</div>
+            <pre className="http">{`claude mcp add --transport http balrog http://127.0.0.1:${info?.mcpPort}/mcp --header "Authorization: Bearer ${fresh.token}"`}</pre>
+            <button className="btn small" onClick={() => setFresh(null)}>Done</button>
+          </div>
+        )}
+        {tokens?.map((t) => (
+          <div key={t.name} className="row">
+            <span className="chip agent">{t.name}</span><span className="muted small grow">created {new Date(t.created).toLocaleString()}</span>
+            <button className="btn small danger" onClick={() => app('tokens.revoke', t.name).then(reloadTokens)}>Revoke</button>
+          </div>
+        ))}
+      </Pane>
+
+      <Pane title="Proxy">
+        <div className="row">
+          <span>{info?.proxy.running ? `Listening on 127.0.0.1:${info.proxy.port}` : 'Stopped'}</span>
+          <button className="btn" onClick={() => act(info?.proxy.running ? 'proxy.stop' : 'proxy.start', {}).catch(() => {})}>{info?.proxy.running ? 'Stop' : 'Start'}</button>
+          <span className="muted small">Test browser: {info?.browser ?? 'no Chrome, Edge or Chromium found'}</span>
+        </div>
+        {info?.startup.map((s: string) => <div key={s} className="warn-text">{s}</div>)}
+        <p className="muted small">Other browsers and phones can use the proxy after installing the Balrog certificate, which was generated on this machine. <a className="ref" onClick={() => app('showCaCert')}>Show the certificate file</a></p>
+        <label>Pass through without interception (one host per line), for sites that break under interception
+          <textarea className="mono" rows={3} value={pass} onChange={(e) => setPass(e.target.value)} />
+        </label>
+        <button className="btn" onClick={() => act('project.setPassthrough', { hosts: lines(pass) }).then(ok('Saved. The proxy restarted.')).catch(() => {})}>Save passthrough hosts</button>
+      </Pane>
+    </div>
+  );
+}

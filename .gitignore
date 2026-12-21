@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+
+# Build output
+out/
+dist/
+release/
+*.tsbuildinfo
+.vite/
+coverage/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+openrouter.key
+mcp-tokens.json
+
+# Balrog data that must never be committed: project files hold recorded traffic,
+# and the proxy's private key is unique to each machine
+*.balrog
+*.balrog-wal
+*.balrog-shm
+*.db
+*.db-wal
+*.db-shm
+balrog-ca.key
+balrog-ca.pem
+profiles/
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local agent settings
+.claude/settings.local.json

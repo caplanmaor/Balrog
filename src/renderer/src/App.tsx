@@ -1,0 +1,90 @@
+import { useEffect, useState } from 'react';
+import { act, app, onEvent, onToast, useLive, type Nav } from './api';
+import { AgentView } from './views/Agent';
+import { TrafficView } from './views/Traffic';
+import { SenderView } from './views/Sender';
+import { AccessView } from './views/Access';
+import { SiteMapView, DecoderView, CompareView, HistoryView } from './views/Tools';
+import { SettingsView } from './views/Settings';
+
+const TABS: { id: string; label: string }[] = [
+  { id: 'agent', label: 'Agent' }, { id: 'traffic', label: 'Traffic' }, { id: 'sitemap', label: 'Site Map' },
+  { id: 'sender', label: 'Request Sender' }, { id: 'access', label: 'Access Tester' }, { id: 'decoder', label: 'Decoder' },
+  { id: 'compare', label: 'Compare' }, { id: 'history', label: 'History' }, { id: 'settings', label: 'Settings' },
+];
+const TOOL_TAB: Record<string, string> = { findings: 'access', scope: 'settings', browser: 'access' };
+
+export function App() {
+  const [nav, setNav] = useState<Nav>({ tool: 'agent' });
+  const [badges, setBadges] = useState<Record<string, string>>({});
+  const [toasts, setToasts] = useState<{ id: number; msg: string }[]>([]);
+  const [task] = useLive<any>(() => act('task.get'), ['task']);
+  const [info] = useLive<any>(() => app('info'), ['proxy']);
+  const [project, reloadProject] = useLive<any>(() => act('project.info'), ['settings']);
+
+  // The agent never switches tabs: it leaves a badge and the tester decides when to look.
+  useEffect(() => onEvent((e) => {
+    if (e.type !== 'badge') return;
+    const tab = TOOL_TAB[e.tool] ?? e.tool;
+    setBadges((b) => (tab === nav.tool ? b : { ...b, [tab]: `${e.author.replace('agent:', '')}: ${e.text}` }));
+  }), [nav.tool]);
+  useEffect(() => onToast((msg) => {
+    const id = Date.now() + Math.random();
+    setToasts((t) => [...t.slice(-3), { id, msg }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 6000);
+  }), []);
+
+  const go = (n: Nav) => { setNav(n); setBadges((b) => { const { [n.tool]: _gone, ...rest } = b; return rest; }); };
+  const takeOver = () => act(task?.takenOver ? 'task.handBack' : 'task.takeOver', task?.takenOver ? { note: '' } : {}).catch(() => {});
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => { if (e.key === 'F9') { e.preventDefault(); if (!task?.takenOver) act('task.takeOver').catch(() => {}); } };
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  }, [task?.takenOver]);
+
+  const View = { agent: AgentView, traffic: TrafficView, sitemap: SiteMapView, sender: SenderView, access: AccessView, decoder: DecoderView, compare: CompareView, history: HistoryView, settings: SettingsView }[nav.tool] ?? AgentView;
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand"><span className="flame" />Balrog</div>
+        <nav className="tabs">
+          {TABS.map((t) => (
+            <button key={t.id} className={nav.tool === t.id ? 'tab active' : 'tab'} onClick={() => go({ tool: t.id })}>
+              {t.label}
+              {badges[t.id] && <span className="badge" title={badges[t.id]}>New</span>}
+            </button>
+          ))}
+        </nav>
+        <div className="controls">
+          <span className={info?.proxy.running ? 'dot on' : 'dot'} title={info?.proxy.running ? `Proxy listening on 127.0.0.1:${info.proxy.port}` : 'Proxy stopped'} />
+          <span className="muted small">{info?.proxy.running ? `:${info.proxy.port}` : 'proxy off'}</span>
+          <div className="segmented" title="Manual: the agent only reads. Assist: it prepares, you send. Auto: it sends in-scope requests within limits.">
+            {(['manual', 'assist', 'auto'] as const).map((m) => (
+              <button key={m} className={task?.mode === m ? 'on' : ''} onClick={() => act('task.setMode', { mode: m }).catch(() => {})}>{m[0].toUpperCase() + m.slice(1)}</button>
+            ))}
+          </div>
+          {task?.limits && <span className="muted small" title="Agent requests used of the task limit">{task.used.requests}/{task.limits.maxRequests}</span>}
+          <button className={task?.takenOver ? 'btn primary' : 'btn danger'} onClick={takeOver} title={task?.takenOver ? 'Let the agent continue. It is told what you changed and sent.' : 'Stop new agent requests now (F9). Every tab stays as it is.'}>
+            {task?.takenOver ? 'Hand back' : 'Take over'}
+          </button>
+        </div>
+      </header>
+      {task?.takenOver && <div className="banner">You have taken over. No agent requests are being sent. Tabs are as the agent left them.</div>}
+      <main className="view"><View nav={nav} go={go} /></main>
+      <div className="toasts">{toasts.map((t) => <div key={t.id} className="toast">{t.msg}</div>)}</div>
+      {project && !project.permissionConfirmed && (
+        <div className="modal-back">
+          <div className="modal">
+            <h2>Before you start</h2>
+            <p>Balrog sends real requests to real systems. Only test targets you own or have written permission to test, and follow the rules of any bug bounty program, including its limits on automated testing.</p>
+            <p className="muted">Requests that have been sent cannot be undone.</p>
+            <button className="btn primary" onClick={() => act('project.confirmPermission').then(reloadProject)}>I have permission to test my targets</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export interface ViewProps { nav: Nav; go: (n: Nav) => void }

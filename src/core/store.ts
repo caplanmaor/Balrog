@@ -1,0 +1,270 @@
+import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
+import type {
+  Approval, Finding, HeaderPairs, LogEntry, Outcome, RequestRecord, RequestSummary, SenderTab, Source, Target,
+} from './types.js';
+import { header, looksText } from './httpText.js';
+
+const SCHEMA = `
+PRAGMA journal_mode = WAL;
+CREATE TABLE IF NOT EXISTS bodies (hash TEXT PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS requests (
+  id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, source TEXT NOT NULL, author TEXT NOT NULL, reason TEXT,
+  identity TEXT, method TEXT NOT NULL, scheme TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL,
+  path TEXT NOT NULL, req_headers TEXT NOT NULL, req_body TEXT, raw_request TEXT,
+  status INTEGER, resp_headers TEXT, resp_body TEXT, resp_length INTEGER, mime TEXT, duration_ms INTEGER, error TEXT
+);
+CREATE INDEX IF NOT EXISTS requests_host ON requests(host, path);
+CREATE VIRTUAL TABLE IF NOT EXISTS requests_fts USING fts5(url, req, resp, tokenize = 'trigram');
+CREATE TABLE IF NOT EXISTS ws_messages (
+  id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, stream TEXT NOT NULL, direction TEXT NOT NULL, binary INTEGER NOT NULL, data BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS action_log (
+  id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, author TEXT NOT NULL, action TEXT NOT NULL, tool TEXT NOT NULL,
+  params TEXT, reason TEXT, outcome TEXT NOT NULL, detail TEXT, approval_id INTEGER, undo TEXT, undone INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS approvals (
+  id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, author TEXT NOT NULL, action TEXT NOT NULL, params TEXT NOT NULL,
+  reason TEXT, why TEXT NOT NULL, status TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS findings (
+  id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, author TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+  status TEXT NOT NULL, proof TEXT NOT NULL, evidence TEXT NOT NULL, request_ids TEXT NOT NULL, agent_opinion TEXT
+);
+CREATE TABLE IF NOT EXISTS sender_tabs (
+  id INTEGER PRIMARY KEY, title TEXT NOT NULL, grp TEXT, target TEXT NOT NULL, raw TEXT NOT NULL, author TEXT NOT NULL,
+  pins TEXT NOT NULL DEFAULT '[]', changed TEXT NOT NULL DEFAULT '[]', last_request_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS secrets (placeholder TEXT PRIMARY KEY, value TEXT NOT NULL);
+`;
+
+const FTS_BODY_LIMIT = 64 * 1024;
+
+export interface NewRequest {
+  source: Source; author: string; reason?: string | null; identity?: string | null;
+  method: string; target: Target; path: string; reqHeaders: HeaderPairs; reqBody: Buffer; rawRequest?: Buffer | null;
+}
+export interface NewResponse {
+  status: number | null; respHeaders: HeaderPairs; respBody: Buffer; durationMs: number; error?: string | null;
+}
+export interface TrafficFilter {
+  search?: string; host?: string; method?: string; status?: number; author?: string; source?: Source;
+  identity?: string; limit?: number; beforeId?: number;
+}
+
+const SUMMARY_COLS = `id, ts, source, author, reason, identity, method, scheme, host, port, path, status,
+  resp_length AS respLength, mime, duration_ms AS durationMs, error`;
+
+export class Store {
+  readonly db: DatabaseSync;
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec(SCHEMA);
+  }
+  close() { this.db.close(); }
+
+  // --- key/value settings
+  kvGet<T>(key: string, def: T): T {
+    const row = this.db.prepare('SELECT value FROM kv WHERE key = ?').get(key) as { value: string } | undefined;
+    return row ? (JSON.parse(row.value) as T) : def;
+  }
+  kvSet(key: string, value: unknown) {
+    this.db.prepare('INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(key, JSON.stringify(value));
+  }
+
+  // --- bodies, stored once by hash
+  private putBody(buf: Buffer | null | undefined): string | null {
+    if (!buf || buf.length === 0) return null;
+    const hash = createHash('sha256').update(buf).digest('hex');
+    this.db.prepare('INSERT OR IGNORE INTO bodies(hash, data) VALUES(?, ?)').run(hash, buf);
+    return hash;
+  }
+  private getBody(hash: string | null): Buffer {
+    if (!hash) return Buffer.alloc(0);
+    const row = this.db.prepare('SELECT data FROM bodies WHERE hash = ?').get(hash) as { data: Uint8Array } | undefined;
+    return row ? Buffer.from(row.data) : Buffer.alloc(0);
+  }
+
+  // --- requests
+  insertRequest(r: NewRequest): number {
+    const res = this.db.prepare(
+      `INSERT INTO requests(ts, source, author, reason, identity, method, scheme, host, port, path, req_headers, req_body, raw_request)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(Date.now(), r.source, r.author, r.reason ?? null, r.identity ?? null, r.method, r.target.scheme, r.target.host,
+      r.target.port, r.path, JSON.stringify(r.reqHeaders), this.putBody(r.reqBody), this.putBody(r.rawRequest));
+    const id = Number(res.lastInsertRowid);
+    const reqText = r.reqHeaders.map(([k, v]) => `${k}: ${v}`).join('\n') + '\n' + this.ftsBody(r.reqBody, header(r.reqHeaders, 'content-type'));
+    this.db.prepare('INSERT INTO requests_fts(rowid, url, req, resp) VALUES(?, ?, ?, ?)')
+      .run(id, `${r.method} ${r.target.scheme}://${r.target.host}${r.path}`, reqText, '');
+    return id;
+  }
+  private ftsBody(body: Buffer, mime?: string | null): string {
+    return body.length && looksText(body, mime) ? body.subarray(0, FTS_BODY_LIMIT).toString('utf8') : '';
+  }
+  setResponse(id: number, r: NewResponse) {
+    const mime = (header(r.respHeaders, 'content-type') ?? '').split(';')[0].trim() || null;
+    this.db.prepare(
+      `UPDATE requests SET status = ?, resp_headers = ?, resp_body = ?, resp_length = ?, mime = ?, duration_ms = ?, error = ? WHERE id = ?`,
+    ).run(r.status, JSON.stringify(r.respHeaders), this.putBody(r.respBody), r.respBody.length, mime, Math.round(r.durationMs), r.error ?? null, id);
+    const text = r.respHeaders.map(([k, v]) => `${k}: ${v}`).join('\n') + '\n' + this.ftsBody(r.respBody, mime);
+    this.db.prepare('UPDATE requests_fts SET resp = ? WHERE rowid = ?').run(text, id);
+  }
+  getRequest(id: number): RequestRecord | null {
+    const row = this.db.prepare(
+      `SELECT ${SUMMARY_COLS}, req_headers, req_body, resp_headers, resp_body, raw_request FROM requests WHERE id = ?`,
+    ).get(id) as any;
+    if (!row) return null;
+    const { req_headers, req_body, resp_headers, resp_body, raw_request, ...summary } = row;
+    return {
+      ...summary,
+      reqHeaders: JSON.parse(req_headers), reqBody: this.getBody(req_body),
+      respHeaders: resp_headers ? JSON.parse(resp_headers) : [], respBody: this.getBody(resp_body),
+      rawRequest: raw_request ? this.getBody(raw_request) : null,
+    };
+  }
+  listRequests(f: TrafficFilter = {}): RequestSummary[] {
+    const where: string[] = [];
+    const args: (string | number)[] = [];
+    if (f.search) {
+      if (f.search.length >= 3) {
+        where.push('id IN (SELECT rowid FROM requests_fts WHERE requests_fts MATCH ?)');
+        args.push('"' + f.search.replace(/"/g, '""') + '"');
+      } else {
+        where.push("(host || path) LIKE ? ESCAPE '\\'");
+        args.push('%' + f.search.replace(/[\\%_]/g, '\\$&') + '%');
+      }
+    }
+    if (f.host) { where.push('host = ?'); args.push(f.host); }
+    if (f.method) { where.push('method = ?'); args.push(f.method.toUpperCase()); }
+    if (f.status) { where.push('status = ?'); args.push(f.status); }
+    if (f.source) { where.push('source = ?'); args.push(f.source); }
+    if (f.identity) { where.push('identity = ?'); args.push(f.identity); }
+    if (f.author) {
+      if (f.author === 'agent') where.push("author LIKE 'agent:%'");
+      else { where.push('author = ?'); args.push(f.author); }
+    }
+    if (f.beforeId) { where.push('id < ?'); args.push(f.beforeId); }
+    const sql = `SELECT ${SUMMARY_COLS} FROM requests ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT ?`;
+    return this.db.prepare(sql).all(...args, Math.min(f.limit ?? 200, 2000)) as unknown as RequestSummary[];
+  }
+  siteMap(): { scheme: string; host: string; port: number; path: string; methods: string; count: number; statuses: string }[] {
+    return this.db.prepare(
+      `SELECT scheme, host, port, CASE WHEN instr(path, '?') > 0 THEN substr(path, 1, instr(path, '?') - 1) ELSE path END AS path,
+        group_concat(DISTINCT method) AS methods, count(*) AS count, group_concat(DISTINCT status) AS statuses
+       FROM requests GROUP BY scheme, host, port, 4 ORDER BY host, 4`,
+    ).all() as any;
+  }
+
+  addWsMessage(stream: string, direction: 'sent' | 'received', binary: boolean, data: Buffer) {
+    this.db.prepare('INSERT INTO ws_messages(ts, stream, direction, binary, data) VALUES(?, ?, ?, ?, ?)')
+      .run(Date.now(), stream, direction, binary ? 1 : 0, data);
+  }
+  listWsMessages(limit = 200) {
+    return (this.db.prepare('SELECT id, ts, stream, direction, binary, data FROM ws_messages ORDER BY id DESC LIMIT ?').all(limit) as any[])
+      .map((r) => ({ ...r, binary: !!r.binary, data: r.binary ? Buffer.from(r.data).toString('base64') : Buffer.from(r.data).toString('utf8') }));
+  }
+
+  // --- action log
+  log(e: { author: string; action: string; tool: string; params: unknown; reason?: string | null; outcome: Outcome;
+    detail?: string | null; approvalId?: number | null; undo?: unknown }): number {
+    const res = this.db.prepare(
+      'INSERT INTO action_log(ts, author, action, tool, params, reason, outcome, detail, approval_id, undo) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(Date.now(), e.author, e.action, e.tool, JSON.stringify(e.params ?? null), e.reason ?? null, e.outcome, e.detail ?? null,
+      e.approvalId ?? null, e.undo === undefined ? null : JSON.stringify(e.undo));
+    return Number(res.lastInsertRowid);
+  }
+  private logRow = (r: any): LogEntry => ({
+    id: r.id, ts: r.ts, author: r.author, action: r.action, tool: r.tool, params: JSON.parse(r.params ?? 'null'), reason: r.reason,
+    outcome: r.outcome, detail: r.detail, approvalId: r.approval_id, undoable: r.undo !== null && !r.undone, undone: !!r.undone,
+  });
+  listLog(f: { author?: string; afterId?: number; limit?: number; mutatingOnly?: boolean } = {}): LogEntry[] {
+    const where: string[] = [];
+    const args: (string | number)[] = [];
+    if (f.author === 'agent') where.push("author LIKE 'agent:%'");
+    else if (f.author) { where.push('author = ?'); args.push(f.author); }
+    if (f.afterId) { where.push('id > ?'); args.push(f.afterId); }
+    const sql = `SELECT * FROM action_log ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT ?`;
+    return (this.db.prepare(sql).all(...args, f.limit ?? 200) as any[]).map(this.logRow);
+  }
+  lastLogId(): number {
+    return ((this.db.prepare('SELECT max(id) AS m FROM action_log').get() as any).m as number) ?? 0;
+  }
+  getUndo(id: number): { entry: LogEntry; undo: any } | null {
+    const r = this.db.prepare('SELECT * FROM action_log WHERE id = ?').get(id) as any;
+    return r ? { entry: this.logRow(r), undo: r.undo ? JSON.parse(r.undo) : null } : null;
+  }
+  markUndone(id: number) { this.db.prepare('UPDATE action_log SET undone = 1 WHERE id = ?').run(id); }
+
+  // --- approvals
+  createApproval(a: Omit<Approval, 'id' | 'ts' | 'status'>): number {
+    return Number(this.db.prepare('INSERT INTO approvals(ts, author, action, params, reason, why, status) VALUES(?, ?, ?, ?, ?, ?, ?)')
+      .run(Date.now(), a.author, a.action, JSON.stringify(a.params), a.reason ?? null, a.why, 'pending').lastInsertRowid);
+  }
+  getApproval(id: number): Approval | null {
+    const r = this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(id) as any;
+    return r ? { ...r, params: JSON.parse(r.params) } : null;
+  }
+  setApprovalStatus(id: number, status: Approval['status']) {
+    this.db.prepare('UPDATE approvals SET status = ? WHERE id = ?').run(status, id);
+  }
+  listApprovals(status?: string): Approval[] {
+    const rows = status
+      ? this.db.prepare('SELECT * FROM approvals WHERE status = ? ORDER BY id DESC LIMIT 200').all(status)
+      : this.db.prepare('SELECT * FROM approvals ORDER BY id DESC LIMIT 200').all();
+    return (rows as any[]).map((r) => ({ ...r, params: JSON.parse(r.params) }));
+  }
+
+  // --- findings
+  addFinding(f: Omit<Finding, 'id' | 'ts' | 'agentOpinion'>): number {
+    return Number(this.db.prepare(
+      'INSERT INTO findings(ts, author, kind, title, status, proof, evidence, request_ids) VALUES(?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(Date.now(), f.author, f.kind, f.title, f.status, f.proof, JSON.stringify(f.evidence), JSON.stringify(f.requestIds)).lastInsertRowid);
+  }
+  private findingRow = (r: any): Finding => ({
+    id: r.id, ts: r.ts, author: r.author, kind: r.kind, title: r.title, status: r.status, proof: r.proof,
+    evidence: JSON.parse(r.evidence), requestIds: JSON.parse(r.request_ids), agentOpinion: r.agent_opinion,
+  });
+  listFindings(): Finding[] {
+    return (this.db.prepare('SELECT * FROM findings ORDER BY id DESC').all() as any[]).map(this.findingRow);
+  }
+  getFinding(id: number): Finding | null {
+    const r = this.db.prepare('SELECT * FROM findings WHERE id = ?').get(id);
+    return r ? this.findingRow(r) : null;
+  }
+  setFindingOpinion(id: number, opinion: string) {
+    this.db.prepare('UPDATE findings SET agent_opinion = ? WHERE id = ?').run(opinion, id);
+  }
+
+  // --- Request Sender tabs
+  private tabRow = (r: any): SenderTab => ({
+    id: r.id, title: r.title, group: r.grp, target: JSON.parse(r.target), raw: r.raw, author: r.author,
+    pins: JSON.parse(r.pins), changed: JSON.parse(r.changed), lastRequestId: r.last_request_id,
+  });
+  createTab(t: Omit<SenderTab, 'id' | 'pins' | 'changed' | 'lastRequestId'> & { changed?: string[] }): SenderTab {
+    const id = Number(this.db.prepare('INSERT INTO sender_tabs(title, grp, target, raw, author, changed) VALUES(?, ?, ?, ?, ?, ?)')
+      .run(t.title, t.group ?? null, JSON.stringify(t.target), t.raw, t.author, JSON.stringify(t.changed ?? [])).lastInsertRowid);
+    return this.getTab(id)!;
+  }
+  getTab(id: number): SenderTab | null {
+    const r = this.db.prepare('SELECT * FROM sender_tabs WHERE id = ?').get(id);
+    return r ? this.tabRow(r) : null;
+  }
+  listTabs(): SenderTab[] {
+    return (this.db.prepare('SELECT * FROM sender_tabs ORDER BY id').all() as any[]).map(this.tabRow);
+  }
+  saveTab(t: SenderTab) {
+    this.db.prepare('UPDATE sender_tabs SET title = ?, grp = ?, target = ?, raw = ?, author = ?, pins = ?, changed = ?, last_request_id = ? WHERE id = ?')
+      .run(t.title, t.group, JSON.stringify(t.target), t.raw, t.author, JSON.stringify(t.pins), JSON.stringify(t.changed), t.lastRequestId, t.id);
+  }
+  deleteTab(id: number) { this.db.prepare('DELETE FROM sender_tabs WHERE id = ?').run(id); }
+
+  // --- secrets vault for placeholders shown to models
+  putSecret(placeholder: string, value: string) {
+    this.db.prepare('INSERT OR IGNORE INTO secrets(placeholder, value) VALUES(?, ?)').run(placeholder, value);
+  }
+  allSecrets(): { placeholder: string; value: string }[] {
+    return this.db.prepare('SELECT placeholder, value FROM secrets').all() as any;
+  }
+}

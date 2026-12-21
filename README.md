@@ -1,0 +1,70 @@
+# Balrog
+
+A free, open source desktop proxy for web security testing, where a person and an AI agent drive the same tools.
+Every control the agent uses is also a manual control, and the app is fully usable with AI switched off.
+
+![A confirmed access control finding with all three request and response pairs](docs/finding.png)
+
+## Run it
+
+Needs Node 22.12 or later, and Chrome, Edge or Chromium for the test browser.
+
+```
+npm install
+npm run dev      # the app, with live reload
+npm test         # the core test suite
+npm run build && npm start
+```
+
+### Try the two-user access test
+
+```
+node scripts/demo-target.mjs
+```
+
+1. In **Settings**, add `127.0.0.1:4010` to the scope.
+2. In **Access Tester**, open the browser for User A and sign in as alice, then User B as bob (`http://127.0.0.1:4010`).
+3. Under "Only User A should see", enter `alice@shop.test`.
+4. Press **Replay**. `/api/orders/1001` is confirmed with proof; `/api/invoices/1001`, which checks the owner, is not.
+
+## How it is built
+
+TypeScript throughout: Electron shell, React interface, Node core.
+
+| Path | What it holds |
+| --- | --- |
+| `src/core/engine.ts` | The action layer. The interface, the built-in agent and outside agents all call `dispatch`. Mode, take over, scope, approval, limits and pins are enforced here, in code, outside any model. |
+| `src/core/actions.ts` | Every action: Traffic, Site Map, Request Sender, Access Tester, Decoder, Compare, history and undo. |
+| `src/core/proxy.ts` | Intercepting proxy on [mockttp](https://github.com/httptoolkit/mockttp): HTTPS, HTTP/2, WebSockets, match and replace, intercept. |
+| `src/core/rawSender.ts` | A separate HTTP/1 path that writes exactly the bytes typed. |
+| `src/core/accessTester.ts` | Three-way replay and the fixed comparison rules. |
+| `src/core/redact.ts` | Swaps cookies, tokens and authorization values for placeholders before text reaches a model, and restores them on send. |
+| `src/core/mcp.ts` | MCP server for outside agents: loopback only, one revocable token per client. |
+| `src/core/store.ts` | One SQLite file per project, full-text search, bodies stored once by hash. |
+| `src/main/agent.ts` | Built-in agent through OpenRouter with the tester's own key. |
+| `src/renderer` | The interface. |
+
+## What works today
+
+- Proxy with per-profile test browsers. The certificate is trusted only in those windows, and each request is labelled with the profile it came from.
+- Traffic history with full-text search, author filter, intercept, and match and replace.
+- Request Sender with tabs, raw bytes, and field-level pins: a tester edit to a tab an agent worked on pins that field, and the agent has to work around it.
+- Access Tester: two profiles to a proven IDOR. A finding is confirmed only when the other user's response contains the owner's data.
+- Manual, Assist and Auto modes, take over (F9) and hand back, approvals for requests that may change data, request and rate limits, action log with undo for settings and tab edits.
+- Decoder (with nested-encoding detection), Compare, Site Map.
+- MCP server and a built-in agent, both calling the same actions.
+
+## Not built yet
+
+Research graph, Bulk Sender, Callbacks, Nuclei scanning, Sequencer, plugins, the Research tab, agent control of the browser (clicking and typing through the DevTools protocol), test recipes other than IDOR, multiple projects, packaged installers, and the offer to download Chromium when no browser is installed.
+
+## Known limits
+
+- Electron's Node uses BoringSSL, which rejects some of the proxy library's upstream TLS settings. `src/main/tlsCompat.ts` falls back to BoringSSL defaults, so the upstream TLS fingerprint is BoringSSL's. Moving the proxy into a plain Node sidecar process would remove this.
+- Only verified on Windows so far. The compatibility checklist in the design (Google sign-in, Cloudflare, 50 varied sites, 100,000-request history, long-lived WebSockets) has not been run.
+- Spend limits depend on the cost OpenRouter reports per call.
+- Response bodies sent to a model can contain personal data. Secrets in headers, cookies and common token fields are replaced; other content is not.
+
+## Licence
+
+Apache-2.0. The Scanner tab, when built, will be powered by Nuclei (MIT); there is no partnership.

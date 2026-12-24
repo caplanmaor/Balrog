@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { act, app, isAgent, time, toast, useLive, type Nav } from '../api';
+import { act, allowTargets, app, isAgent, targetsIn, time, toast, useLive, type Nav } from '../api';
 import type { ViewProps } from '../App';
 import { Author } from './shared';
 import { ResearchMap } from './Graph';
@@ -32,8 +32,9 @@ const plain = (s: string) => s.replace(/\*\*|__|`/g, '').replace(/^#+\s*/, '').t
 function rest(text: string): string {
   const lines = text.split('\n');
   const i = lines.findIndex((l) => l.trim());
-  return plain(lines[i] ?? '').length <= 96 ? lines.slice(i + 1).join('\n').trim() : text;
+  return lines.slice(i + 1).join('\n').trim();
 }
+const firstLine = (text: string) => text.split('\n').find((l) => l.trim()) ?? '';
 function headline(text: string): string {
   const first = plain(text.split('\n').find((l) => l.trim()) ?? '');
   if (first.length <= 96) return first.replace(/[:.]$/, '');
@@ -65,6 +66,18 @@ export function AgentView({ go }: ViewProps) {
   useEffect(() => { end.current?.scrollIntoView({ block: 'end' }); }, [steps.length, steps.at(-1)?.actions.length]);
 
   // The agent's latest closing message is its conclusion so far. Until it has finished a turn, there is none.
+  // The headline of the panel is counted from the map, not taken from the agent's wording.
+  const [graph] = useLive<any>(() => act('leads.graph'), ['leads', 'traffic', 'findings', 'scope']);
+  const tally = (() => {
+    const ls: any[] = (graph?.leads ?? []).filter((l: any) => l.kind === 'lead' || l.requests > 0 || l.endpoint || l.claim);
+    const n = (k: number, one: string, many = `${one}s`) => (k ? `${k} ${k === 1 ? one : many}` : '');
+    const confirmed = ls.filter((l) => l.status === 'confirmed').length;
+    const evidence = ls.filter((l) => l.claim && l.status !== 'confirmed' && l.stopReason === null).length;
+    const dead = ls.filter((l) => l.status === 'dead_end').length;
+    const untested = (graph?.endpoints ?? []).filter((e: any) => !e.leadIds.length).length;
+    const parts = [confirmed ? `${confirmed} confirmed` : '', evidence ? `${evidence} with evidence, not proven` : '', n(dead, 'dead end'), n(untested, 'endpoint untested', 'endpoints untested')].filter(Boolean);
+    return ls.length && parts.length ? parts.join(' \u00b7 ') : null;
+  })();
   const conclusion = [...steps].reverse().find((s) => s.who === 'Agent' && s.text && !s.actions.length);
   const lastKey = steps.at(-1)?.key;
 
@@ -91,7 +104,17 @@ export function AgentView({ go }: ViewProps) {
     return out;
   };
   const say = (t: string) => { if (t.trim()) void app('agent.say', t.trim()); };
-  const send = () => { say(text); setText(''); };
+  const [ask, setAsk] = useState<{ text: string; targets: ReturnType<typeof targetsIn> } | null>(null);
+  const send = async () => {
+    const t = text.trim();
+    if (!t) return;
+    setText('');
+    const named = targetsIn(t);
+    const inside: boolean[] = named.length ? await act('scope.check', { urls: named.map((n) => n.url) }).catch(() => []) : [];
+    const outside = named.filter((_, i) => !inside[i]);
+    if (outside.length) setAsk({ text: t, targets: outside }); else say(t);
+  };
+  const allow = () => { if (ask) allowTargets(ask.targets.map((t) => t.rule)).then(() => { say(ask.text); setAsk(null); }).catch(() => {}); };
   const openRef = (ref: any) => go(ref.kind === 'request' ? { tool: 'traffic', requestId: ref.id } : ref.kind === 'tab' ? { tool: 'sender', tabId: ref.id } : { tool: 'access', findingId: ref.id });
 
   const state = settings?.running ? ['working', 'Working'] : task?.takenOver ? ['waiting', 'Paused: you took over'] : waiting ? ['waiting', 'Waiting for you'] : ['', 'Idle'];
@@ -115,15 +138,17 @@ export function AgentView({ go }: ViewProps) {
         {conclusion && (
           <div className="sofar">
             <div className="small muted">So far</div>
-            <div className="lead">{headline(conclusion.text)}</div>
+            <div className="lead">{tally ?? headline(conclusion.text)}</div>
+            {tally && <div className="small muted" style={{ marginTop: 4 }}>{headline(conclusion.text)}</div>}
           </div>
         )}
 
         <div className="steplist">
           {!steps.length ? (
             <div className="empty">
-              <p>Describe a goal, ask about recorded traffic, or correct the agent while it works.</p>
-              <p>It uses the same tools you do. In Assist it prepares requests and waits for you to send them.</p>
+              <p><b>Tell the agent what to test.</b> It maps the target, tests it and proves what it finds on its own, inside the scope and limits you set.</p>
+              <p>If the app has a login, give it two test accounts so it can check what one user can reach of another's. Anything you type here goes to the model.</p>
+              <p>You can correct it at any time, or stop it with Take over (F9).</p>
               {settings && !settings.hasKey && <p><a className="ref" onClick={() => go({ tool: 'settings' })}>Add a model key</a> to use it. Every tool works without one.</p>}
             </div>
           ) : <div className="label">Steps</div>}
@@ -135,7 +160,9 @@ export function AgentView({ go }: ViewProps) {
               <div key={s.key} className="srow-wrap" data-lead={d.leadId}>
                 <button className="srow" aria-expanded={isOpen} onClick={() => setOpen({ ...open, [s.key]: !isOpen })}>
                   <span className="sdot" aria-hidden="true" style={{ background: d.dot }} />
-                  <span className="stitle">{d.title}</span>
+                  {isOpen && s.text
+                    ? <span className="stitle open" onClick={(e) => { if ((e.target as HTMLElement).closest('a')) e.stopPropagation(); }}>{linked(firstLine(s.text).replace(/[:.]$/, ''))}</span>
+                    : <span className="stitle">{d.title}</span>}
                   <span className="who" style={{ color: s.who === 'Agent' ? 'var(--agent)' : s.who === 'You' ? 'var(--you)' : 'var(--muted)' }}>{s.who}</span>
                   <span className="meta mono">{d.meta}</span>
                 </button>
@@ -160,12 +187,23 @@ export function AgentView({ go }: ViewProps) {
         </div>
 
         <div className="agent-foot">
+          {ask && (
+            <div className="ask">
+              <div className="ask-head"><b>Are you allowed to test {ask.targets.map((t) => t.label).join(' and ')}?</b></div>
+              <div className="what">It is not in scope yet. The agent sends real requests, only to targets in scope, and cannot add one itself.</div>
+              <div className="btns">
+                <button className="btn primary big" onClick={allow}>Yes, add to scope and start</button>
+                <button className="btn" onClick={() => { say(ask.text); setAsk(null); }}>Send without adding</button>
+                <button className="btn ghost" onClick={() => { setText(ask.text); setAsk(null); }}>Cancel</button>
+              </div>
+            </div>
+          )}
           <Waiting go={go} running={!!settings?.running} onCount={setWaiting} />
           <div className="composer">
             <label htmlFor="goal" className="sr">Message the agent</label>
-            <textarea id="goal" rows={1} value={text} placeholder="Goal, question or correction" onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } }} />
-            <button className="btn dark" disabled={!text.trim()} onClick={send}>Send</button>
+            <textarea id="goal" rows={1} value={text} placeholder={chat?.length ? 'Goal, question or correction' : 'What should it test? Add the URL and test accounts'} onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); } }} />
+            <button className="btn dark" disabled={!text.trim()} onClick={() => void send()}>Send</button>
           </div>
         </div>
       </section>

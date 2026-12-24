@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { act, app, onEvent, onToast, useLive, type Nav } from './api';
+import { act, allowTargets, app, targetsIn, onEvent, onToast, useLive, type Nav } from './api';
 import { AgentView } from './views/Agent';
 import { TrafficView } from './views/Traffic';
 import { SenderView } from './views/Sender';
@@ -17,7 +17,11 @@ const TOOLS: { id: string; label: string }[] = [
   { id: 'decoder', label: 'Decoder' }, { id: 'compare', label: 'Compare' },
 ];
 const TOOL_TAB: Record<string, string> = { findings: 'access', scope: 'settings', browser: 'access' };
-const MODE_HINT: Record<string, string> = { manual: 'agent only reads', assist: 'agent prepares, you send', auto: 'agent sends within scope and limits' };
+const MODE: Record<string, [string, string]> = {
+  auto: ['Agent runs on its own', 'It sends requests itself, only to targets in scope and inside the limits. Take over stops it at once.'],
+  assist: ['Agent prepares, you send', 'It drafts requests and waits for you to send them. Change this in Settings.'],
+  manual: ['Agent only reads', 'It can read what was recorded but not act. Change this in Settings.'],
+};
 
 export function App() {
   const [nav, setNav] = useState<Nav>({ tool: 'agent' });
@@ -68,7 +72,10 @@ export function App() {
   const activeTool = TOOLS.find((t) => t.id === nav.tool);
   const toolBadges = TOOLS.filter((t) => badges[t.id]).length;
   const rule = scope?.scope.include[0];
-  const mode: string = task?.mode ?? 'assist';
+  const mode: string = task?.mode ?? 'auto';
+  const [target, setTarget] = useState('');
+  const named = targetsIn(target);
+  const begin = () => allowTargets(named.map((t) => t.rule)).then(reloadProject).catch(() => {});
 
   return (
     <div className="app">
@@ -91,17 +98,13 @@ export function App() {
         </div>
         <div className="controls">
           <button className="target tab" onClick={() => go({ tool: 'settings' })} title={info?.proxy.running ? `Proxy listening on 127.0.0.1:${info.proxy.port}. Click to change scope.` : 'The proxy is stopped. Click to open Settings.'}>
-            <span className={info?.proxy.running && scope?.scope.include.length ? 'dot on' : 'dot'} />
+            <span className={!info?.proxy.running ? 'dot' : scope?.scope.include.length ? 'dot on' : 'dot warn'} />
             {rule ? <><b>In scope</b> <span className="mono">{rule.host}{rule.port ? `:${rule.port}` : ''}</span>{scope.scope.include.length > 1 ? ` +${scope.scope.include.length - 1}` : ''}</> : <b>No scope set</b>}
           </button>
           <div className="tw">
-            <div className="segmented modes" role="group" aria-label="Agent mode">
-              {(['manual', 'assist', 'auto'] as const).map((m) => (
-                <button key={m} className={mode === m ? 'on' : ''} aria-pressed={mode === m} onClick={() => act('task.setMode', { mode: m }).catch(() => {})}>{m[0].toUpperCase() + m.slice(1)}</button>
-              ))}
-            </div>
+            <button className="tab agent-mode" onClick={() => go({ tool: 'settings' })}><span className={!task?.takenOver && mode === 'auto' ? 'dot agent' : 'dot off'} />{task?.takenOver ? 'Agent paused' : MODE[mode][0]}</button>
             <div className="tip right">
-              <b>{mode[0].toUpperCase() + mode.slice(1)}:</b> {MODE_HINT[mode]}<br />
+              {task?.takenOver ? 'You took over. Hand back to let it continue.' : MODE[mode][1]}<br />
               <span className="dim">{task?.limits ? `Agent requests ${task.used.requests} / ${task.limits.maxRequests}` : 'No request limit set'} · {info?.proxy.running ? `Proxy on :${info.proxy.port}` : 'Proxy off'}</span>
             </div>
           </div>
@@ -117,10 +120,15 @@ export function App() {
       {project && !project.permissionConfirmed && (
         <div className="modal-back">
           <div className="modal">
-            <h2>Before you start</h2>
+            <h2>What are you testing?</h2>
             <p>Balrog sends real requests to real systems. Only test targets you own or have written permission to test, and follow the rules of any bug bounty program, including its limits on automated testing.</p>
-            <p className="muted">Requests that have been sent cannot be undone.</p>
-            <button className="btn primary big" onClick={() => act('project.confirmPermission').then(reloadProject)}>I have permission to test my targets</button>
+            <label className="muted small" htmlFor="first-target">Target the agent may test (a URL or host; you can add more later)</label>
+            <input id="first-target" autoFocus value={target} placeholder="https://staging.example.com or 127.0.0.1:3000" onChange={(e) => setTarget(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && named.length) begin(); }} />
+            <p className="muted small">The agent works only inside this scope and cannot change it. Requests that have been sent cannot be undone.</p>
+            <div className="row" style={{ gap: 8 }}>
+              <button className="btn primary big" disabled={!named.length} onClick={begin}>I have permission to test {named.length ? named.map((t) => t.label).join(', ') : 'this target'}</button>
+              <button className="btn ghost" onClick={() => act('project.confirmPermission').then(reloadProject)}>Set the scope later</button>
+            </div>
           </div>
         </div>
       )}

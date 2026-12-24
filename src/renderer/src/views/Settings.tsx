@@ -23,7 +23,7 @@ export function SettingsView(_p: ViewProps) {
 
   const [inc, setInc] = useState(''); const [exc, setExc] = useState(''); const [sens, setSens] = useState('');
   useEffect(() => { if (scope) { setInc(showRules(scope.scope.include)); setExc(showRules(scope.scope.exclude)); setSens(scope.sensitive.join('\n')); } }, [scope]);
-  const [limits, setLimits] = useState({ maxRequests: 200, maxRatePerSec: 2, maxSpendUsd: 2 });
+  const [limits, setLimits] = useState({ maxRequests: 500, maxRatePerSec: 10, maxSpendUsd: 5 });
   useEffect(() => { if (task?.limits) setLimits(task.limits); }, [task?.limits?.maxRequests, task?.limits?.maxRatePerSec, task?.limits?.maxSpendUsd]);
   const [pass, setPass] = useState('');
   useEffect(() => { if (project) setPass(project.passthroughHosts.join('\n')); }, [project]);
@@ -51,7 +51,17 @@ export function SettingsView(_p: ViewProps) {
       </Pane>
 
       <Pane title="Task limits">
-        <p className="muted small">Auto cannot start without these. Requests that may change data still ask you first.</p>
+        <p className="muted small">The agent works on its own by default: it sends requests itself, only to targets in scope and inside these limits. Take over (F9) stops it at once.</p>
+        <div className="row">
+          <label>How the agent works
+            <select value={task?.mode ?? 'auto'} onChange={(e) => act('task.setMode', { mode: e.target.value }).catch(() => {})}>
+              <option value="auto">On its own, inside scope and limits</option>
+              <option value="assist">Prepares requests, I send them</option>
+              <option value="manual">Reads only</option>
+            </select>
+          </label>
+          <label className="check" style={{ alignSelf: 'flex-end' }}><input type="checkbox" checked={!!task?.confirmChanges} onChange={(e) => act('task.setConfirmChanges', { on: e.target.checked }).catch(() => {})} /> Ask me before requests that may change data (POST, PUT, DELETE...)</label>
+        </div>
         <div className="row">
           <label>Most agent requests<input type="number" value={limits.maxRequests} onChange={(e) => setLimits({ ...limits, maxRequests: Number(e.target.value) })} /></label>
           <label>Requests per second<input type="number" step="0.5" value={limits.maxRatePerSec} onChange={(e) => setLimits({ ...limits, maxRatePerSec: Number(e.target.value) })} /></label>

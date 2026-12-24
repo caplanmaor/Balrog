@@ -54,6 +54,11 @@ code { font-family: var(--mono); font-size: 12.5px; }
 .target b { color: var(--text); font-weight: 600; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--err-dot); flex: none; }
 .dot.on { background: var(--ok-dot); }
+.dot.warn { background: var(--warn-dot); }
+.dot.off { background: #AEB5BF; }
+.dot.agent { background: var(--agent); }
+.agent-mode { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+.modal input { width: 100%; min-height: 38px; }
 .segmented { display: flex; gap: 2px; padding: 3px; border-radius: 10px; background: var(--hover); }
 .segmented button { min-height: 30px; padding: 0 12px; border: 0; border-radius: 7px; font-size: 13px; font-weight: 600; background: transparent; color: #4A535E; }
 .segmented button.on { background: var(--panel); color: var(--text); box-shadow: 0 1px 3px rgba(20, 23, 26, .16); }
@@ -199,6 +204,9 @@ code { font-family: var(--mono); font-size: 12.5px; }
 .srow:hover { background: var(--panel2); }
 .srow .sdot { flex: none; width: 8px; height: 8px; border-radius: 50%; }
 .srow .stitle { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.srow[aria-expanded="true"] { align-items: flex-start; }
+.srow[aria-expanded="true"] .sdot { margin-top: 7px; }
+.srow .stitle.open { white-space: normal; overflow: visible; text-align: left; line-height: 20px; }
 .srow .who { flex: none; font-size: 12px; font-weight: 600; }
 .srow .meta { flex: none; min-width: 58px; text-align: right; color: var(--muted); }
 .sdetail { padding: 0 4px 14px 22px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; color: var(--text2); font-size: 13.5px; }
@@ -248,7 +256,14 @@ button.gn:hover { box-shadow: 0 4px 14px rgba(20, 23, 26, .12); z-index: 3; }
 .gn.confirmed { border: 2px solid var(--err-dot); background: #FFF8F8; } .gn.confirmed .t2 { color: var(--err); font-weight: 600; }
 .gn.dead_end, .gn.dropped { color: #4A535E; }
 .gn.sel { box-shadow: 0 0 0 4px rgba(59, 91, 255, .22); }
-.gn .tip { top: calc(100% + 8px); }
+/* The map's hover note. It must never read as a node: smaller type, square-ish corners, a notch, a shadow, and it hangs off the node's far corner on a diagonal. */
+.gn .tip { top: calc(100% + 10px); left: 34%; width: 224px; padding: 8px 10px 9px; border-radius: 6px; background: #2A2F3A; color: #EEF0F3; font-size: 12px; line-height: 16px; box-shadow: 0 10px 28px rgba(20, 23, 26, .30); animation: tipin .12s ease-out .28s both; }
+.gn .tip::before { content: ''; position: absolute; top: -6px; left: 16px; border: 6px solid transparent; border-top: 0; border-bottom-color: #2A2F3A; }
+.gn .tip.right { left: auto; right: 30%; }
+.gn .tip.right::before { left: auto; right: 16px; }
+.gn .tip b { display: block; font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase; color: #AEB6C2; font-weight: 600; margin-bottom: 2px; }
+.gn .tip .dim { display: block; margin-top: 5px; padding-top: 5px; border-top: 1px solid rgba(255, 255, 255, .14); color: #AEB6C2; font-size: 11px; }
+@keyframes tipin { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
 .gn:hover > span > .tip { display: block; }
 .map-empty { margin: auto; max-width: 460px; text-align: center; color: var(--muted); display: flex; flex-direction: column; gap: 10px; align-items: center; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 28px; }
 .map-empty b { color: var(--text); font-size: 15px; }

@@ -243,3 +243,78 @@ describe('a draft the agent prepared', () => {
     expect(after.requests).toBe(1);
   });
 });
+
+describe('agent-first defaults', () => {
+  it('sends a request that may change data without stopping, unless the tester asked to be asked or marked the endpoint sensitive', async () => {
+    await engine.dispatch(TESTER, 'task.setLimits', { maxRequests: 500, maxRatePerSec: 100, maxSpendUsd: 0, resetUsage: true });
+    await engine.dispatch(TESTER, 'task.setMode', { mode: 'auto' });
+    const post = `POST /login?pin=1 HTTP/1.1\nHost: 127.0.0.1:${port}\nConnection: close\n\n`;
+    const tab = (await engine.dispatch(AGENT, 'sender.createTab', { target: T(), raw: post }, { reason: 'post' })).result as any;
+    expect((await engine.dispatch(AGENT, 'sender.send', { tabId: tab.id }, { reason: 'post it' })).status).toBe('ok');
+    await engine.dispatch(TESTER, 'scope.setSensitive', { patterns: ['/login'] });
+    expect((await engine.dispatch(AGENT, 'sender.send', { tabId: tab.id }, { reason: 'post it again' })).status).toBe('needs_approval');
+    await engine.dispatch(TESTER, 'scope.setSensitive', { patterns: [] });
+    await engine.dispatch(TESTER, 'task.setConfirmChanges', { on: true });
+    expect((await engine.dispatch(AGENT, 'sender.send', { tabId: tab.id }, { reason: 'post it a third time' })).status).toBe('needs_approval');
+    await engine.dispatch(TESTER, 'task.setConfirmChanges', { on: false });
+    expect((await engine.dispatch(AGENT, 'task.setConfirmChanges', { on: false }, { reason: 'x' })).status).toBe('blocked');
+  });
+  it('lets the agent make a test user from a recorded request without seeing the session', async () => {
+    const asAlice = `GET /login?pin=2 HTTP/1.1\nHost: 127.0.0.1:${port}\nCookie: sid=alice-secret-value\nConnection: close\n\n`;
+    const tab = (await engine.dispatch(TESTER, 'sender.createTab', { target: T(), raw: asAlice })).result as any;
+    const sent = (await engine.dispatch(TESTER, 'sender.send', { tabId: tab.id })).result as any;
+    const made = await engine.dispatch(AGENT, 'access.adoptSession', { name: 'User A', requestId: sent.id, markers: ['alice@example.test'] }, { reason: 'owner session' });
+    expect(made.status).toBe('ok');
+    expect(JSON.stringify(made.result)).not.toContain('alice-secret-value');
+    expect(engine.identities['User A'].auth['127.0.0.1'].cookie).toBe('sid=alice-secret-value');
+    expect(engine.identities['User A'].markers).toEqual(['alice@example.test']);
+    const none = await engine.dispatch(AGENT, 'access.adoptSession', { name: 'User B', requestId: 1 }, { reason: 'no session here' });
+    expect(none.status).toBe('blocked');
+  });
+});
+
+describe('reflected input proof', () => {
+  it('confirms only when an HTML page returns a tag from the request unchanged', async () => {
+    const page = http.createServer((req, res) => {
+      const u = new URL(req.url!, 'http://x');
+      if (u.pathname === '/raw') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(`<p>${u.searchParams.get('q')}</p>`); }
+      if (u.pathname === '/safe') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(`<p>${(u.searchParams.get('q') ?? '').replace(/</g, '&lt;')}</p>`); }
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ q: u.searchParams.get('q') }));
+    });
+    await new Promise<void>((r) => page.listen(0, '127.0.0.1', r));
+    const p2 = (page.address() as { port: number }).port;
+    const send = async (path: string) => {
+      const tab = (await engine.dispatch(TESTER, 'sender.createTab', { target: { scheme: 'http', host: '127.0.0.1', port: p2 }, raw: `GET ${path} HTTP/1.1\nHost: 127.0.0.1:${p2}\nConnection: close\n\n` })).result as any;
+      return ((await engine.dispatch(TESTER, 'sender.send', { tabId: tab.id })).result as any).id as number;
+    };
+    const payload = '?q=%3Cscript%3Ealert(1)%3C/script%3E';
+    const raw1 = await send(`/raw${payload}`), safe = await send(`/safe${payload}`), api = await send(`/json${payload}`), plain = await send('/raw?q=hello-world');
+    for (const id of [safe, api, plain]) expect((await engine.dispatch(AGENT, 'findings.proveReflection', { requestId: id }, { reason: 'prove' })).status).toBe('blocked');
+    const ok = await engine.dispatch(AGENT, 'findings.proveReflection', { requestId: raw1 }, { reason: 'prove' });
+    expect(ok.status).toBe('ok');
+    expect(ok.result).toMatchObject({ status: 'confirmed', kind: 'reflection', requestIds: [raw1] });
+    await new Promise((r) => page.close(r));
+  });
+});
+
+describe('what counts as an endpoint', () => {
+  it('ignores guessed paths that do not exist, and folds odd ids into the endpoint a lead named', async () => {
+    const { graphOf } = await import('../src/core/leads.js');
+    const app = http.createServer((req, res) => {
+      if (req.url!.startsWith('/v1/files/att-')) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{}'); }
+      res.writeHead(404); res.end('no');
+    });
+    await new Promise<void>((r) => app.listen(0, '127.0.0.1', r));
+    const p3 = (app.address() as { port: number }).port;
+    const send = async (path: string) => {
+      const tab = (await engine.dispatch(TESTER, 'sender.createTab', { target: { scheme: 'http', host: '127.0.0.1', port: p3 }, raw: `GET ${path} HTTP/1.1\nHost: 127.0.0.1:${p3}\nConnection: close\n\n` })).result as any;
+      await engine.dispatch(TESTER, 'sender.send', { tabId: tab.id });
+    };
+    const lead = (await engine.dispatch(AGENT, 'leads.add', { title: 'Files by id', endpoint: '/v1/files/{id}' }, { reason: 'idea' })).result as any;
+    await send('/v1/files/att-9001'); await send('/v1/guess-one'); await send('/v1/guess-two');
+    const g = graphOf(engine.store, { include: [], exclude: [] });
+    expect(g.endpoints.find((e) => e.path === '/v1/files/{id}')).toMatchObject({ seen: 1, leadIds: [lead.id] });
+    expect(g.endpoints.some((e) => e.path.includes('att-9001') || e.path.includes('guess'))).toBe(false);
+    await new Promise((r) => app.close(r));
+  });
+});

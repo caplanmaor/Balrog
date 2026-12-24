@@ -300,8 +300,8 @@ export class Store {
       .run(l.parentId, l.kind, l.title, l.note, l.stopReason, l.placedByTester ? 1 : 0, l.pos, l.endpoint, l.claim, l.id);
   }
   /** Every recorded path with how often it was requested, split by the lead the request was sent for. */
-  pathCounts(): { scheme: string; host: string; port: number; path: string; leadId: number | null; n: number; firstId: number }[] {
-    return this.db.prepare('SELECT scheme, host, port, path, lead_id AS leadId, count(*) AS n, min(id) AS firstId FROM requests GROUP BY scheme, host, port, path, lead_id').all() as any[];
+  pathCounts(): { scheme: string; host: string; port: number; path: string; leadId: number | null; n: number; firstId: number; found: number }[] {
+    return this.db.prepare('SELECT scheme, host, port, path, lead_id AS leadId, count(*) AS n, min(id) AS firstId, sum(CASE WHEN status IS NOT NULL AND status NOT IN (404, 405) THEN 1 ELSE 0 END) AS found FROM requests GROUP BY scheme, host, port, path, lead_id').all() as any[];
   }
   deleteLead(id: number) { this.db.prepare('DELETE FROM leads WHERE id = ?').run(id); }
   /** What actually ran for each lead: requests sent, the time of the latest one, and findings by status. */

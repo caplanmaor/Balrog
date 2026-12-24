@@ -24,6 +24,7 @@ function look(l: Lead): { cls: string; label: string; chip: string } {
     default: return { cls: 'idea', label: 'Not tested', chip: 'Not tested' };
   }
 }
+const clip = (t: string) => (t.length > 150 ? `${t.slice(0, 148)}\u2026` : t);
 const OPEN = new Set(['active', 'tested', 'prepared', 'needs_review']);
 const UNTESTED = new Set(['idea', 'dropped', 'prepared']);
 const RANK: Record<string, number> = { confirmed: 0, needs_review: 1, active: 2, tested: 3, prepared: 4, idea: 5, dead_end: 6, dropped: 7 };
@@ -45,7 +46,7 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
   useEffect(() => { if (focus !== null) { setSel({ lead: focus }); setView('graph'); setFilter('all'); setFind(''); } }, [focus]);
   const select = (s: Sel) => { setSel(s); onFocus(s && 'lead' in s ? s.lead : null); };
 
-  const leads = useMemo(() => (g?.leads ?? []).filter((l) => l.kind === 'lead'), [g]);
+  const leads = useMemo(() => (g?.leads ?? []).filter((l) => l.kind === 'lead' || l.requests > 0 || !!l.endpoint || !!l.claim), [g]);
   const byId = useMemo(() => new Map((g?.leads ?? []).map((l) => [l.id, l])), [g]);
   const untestedEndpoints = (g?.endpoints ?? []).filter((e) => !e.leadIds.length);
   const counts = {
@@ -78,9 +79,12 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
     for (const [area, ls] of loose) out.push({ key: `a:${area}`, title: area, code: false, endpoint: null, ...cap(sort(ls)), sub: `${ls.length} lead${ls.length === 1 ? '' : 's'} · no endpoint yet` });
     out.sort((a, b) => Number(b.leads.length > 0) - Number(a.leads.length > 0) || Math.min(...a.leads.map((l) => RANK[l.status]), 9) - Math.min(...b.leads.map((l) => RANK[l.status]), 9));
     if (out.length <= MAX) return out;
-    // Never more than five branches: the rest are one click away in the list.
-    const rest = out.length - (MAX - 1);
-    return [...out.slice(0, MAX - 1), { key: 'more', title: `${rest} more endpoints`, code: false, endpoint: null, leads: [], hidden: 0, more: rest, sub: 'Open the list' }];
+    // Five branches at most, except that nothing live or confirmed is ever folded away: dead ends and untested endpoints are one click away in the list.
+    const live = out.filter((b) => b.leads.some((l) => l.status !== 'dead_end' && l.status !== 'dropped')).length;
+    const shown = Math.max(MAX - 1, live);
+    const rest = out.length - shown;
+    if (rest <= 0) return out;
+    return [...out.slice(0, shown), { key: 'more', title: `${rest} more endpoint${rest === 1 ? '' : 's'}`, code: false, endpoint: null, leads: [], hidden: 0, more: rest, sub: 'Dead ends and untested \u00b7 open the list' }];
   }, [g, leads, byId, filter, find]);
 
   // Layout: one row per lead; a branch sits level with the middle of its leads; the root with the middle of everything.
@@ -94,7 +98,8 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
     return { rows, height: Math.max(1, row) * PITCH - (PITCH - B.h), rootY: rows.length ? (rows[0].y + rows[rows.length - 1].y) / 2 - (ROOT.h - B.h) / 2 : 0 };
   }, [branches]);
 
-  const hostLabel = scope?.scope.include[0]?.host ?? 'Project';
+  const targets: string[] = (scope?.scope.include ?? []).map((r: any) => `${r.host}${r.port ? `:${r.port}` : ''}`);
+  const hostLabel = targets.length > 1 ? `${targets[0]} +${targets.length - 1}` : targets[0] ?? 'Project';
   const selLead = sel && 'lead' in sel ? byId.get(sel.lead) : undefined;
   const selEndpoint = sel && 'endpoint' in sel ? g?.endpoints.find((e) => e.path === sel.endpoint) : undefined;
   const loose = (findings ?? []).filter((f) => !f.leadId && (f.status === 'confirmed' || f.status === 'needs_review'));
@@ -181,7 +186,7 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
                   <button key={b.key} className={cls} style={{ left: B.x, top: r.y, width: B.w, height: B.h }} onClick={click}>
                     <span>
                       <span className={b.code ? 't1 code' : 't1'}>{b.title}</span><span className="t2">{b.sub}</span>
-                      {e && <span className="tip">{e.firstRequestId ? `First seen in req ${e.firstRequestId}. ` : 'Added by hand. '}Recorded {e.seen} time{e.seen === 1 ? '' : 's'}.{e.leadIds.length ? '' : ' No lead has tested it yet.'}<br /><span className="dim">Click to open</span></span>}
+                      {e && <span className="tip"><b>Endpoint</b>{e.firstRequestId ? `First seen in req ${e.firstRequestId}, recorded ${e.seen} time${e.seen === 1 ? '' : 's'}.` : 'Named by a lead; not seen in traffic yet.'}{e.leadIds.length ? '' : ' Nobody has tested it.'}<span className="dim">Click for details</span></span>}
                     </span>
                   </button>
                 );
@@ -193,7 +198,7 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
                     <button key={l.id} id={`lead${l.id}`} className={`gn ${k.cls} ${selLead?.id === l.id ? 'sel' : ''}`} style={{ left: L.x, top: (r.first + i) * PITCH, width: L.w, height: L.h }} onClick={() => select({ lead: l.id })}>
                       <span>
                         <span className="t1">{l.title}</span><span className="t2">{k.label}</span>
-                        <span className="tip right"><b>Lead {l.id}</b><br />{l.claim ?? l.stopReason ?? (l.note || 'No notes yet.')}<br /><span className="dim">{l.requests} request{l.requests === 1 ? '' : 's'} · {isAgent(l.author) ? 'Agent' : 'You'}{l.status === 'confirmed' ? '' : ' · not proven'}<br />Click to open</span></span>
+                        <span className="tip right"><b>Lead {l.id} · {k.chip}</b>{clip(l.claim ?? l.stopReason ?? (l.note || 'No notes yet.'))}<span className="dim">{l.requests} request{l.requests === 1 ? '' : 's'} · {isAgent(l.author) ? 'by the agent' : 'by you'} · click for details</span></span>
                       </span>
                     </button>
                   );

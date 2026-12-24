@@ -87,6 +87,15 @@ export function graphOf(store: Store, scope: Scope): GraphView {
   const scoped = scope.include.length > 0;
   const byPath = new Map<string, EndpointView>();
   const leadPaths = new Map<number, Map<string, number>>();
+  /** Paths where something answered other than "not found". A guessed path that does not exist is not an endpoint. */
+  const exists = new Set<string>();
+  // An endpoint a lead names, such as /v1/files/{id}, also covers traffic whose id did not look like one to us (/v1/files/att-9001).
+  const named = [...new Set(store.listLeads().map((l) => l.endpoint).filter((p): p is string => !!p && p.includes('{id}')))].map((p) => p.split('/'));
+  const fold = (path: string) => {
+    const parts = path.split('/');
+    const t = named.find((n) => n.length === parts.length && n.every((seg, i) => seg === parts[i] || (seg === '{id}' && /\d/.test(parts[i]))));
+    return t ? t.join('/') : path;
+  };
   const at = (path: string) => {
     let e = byPath.get(path);
     if (!e) byPath.set(path, (e = { path, seen: 0, requests: 0, firstRequestId: null, leadIds: [] }));
@@ -94,8 +103,9 @@ export function graphOf(store: Store, scope: Scope): GraphView {
   };
   for (const r of store.pathCounts()) {
     if (scoped && !inScope(scope, `${r.scheme}://${r.host}:${r.port}${r.path}`)) continue;
-    const path = endpointOf(r.path);
+    const path = fold(endpointOf(r.path));
     if (r.leadId === null && STATIC.test(path)) continue;
+    if (r.found) exists.add(path);
     const e = at(path);
     e.seen += r.n;
     if (e.firstRequestId === null || r.firstId < e.firstRequestId) e.firstRequestId = r.firstId;
@@ -109,10 +119,10 @@ export function graphOf(store: Store, scope: Scope): GraphView {
   const leads = viewLeads(store).map((l) => {
     // Where the author put it wins; otherwise it sits on the endpoint most of its requests went to.
     const sent = [...(leadPaths.get(l.id) ?? [])].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
-    const endpoint = l.kind === 'lead' ? l.endpoint ?? sent : null;
+    const endpoint = l.kind === 'lead' || l.endpoint || sent ? l.endpoint ?? sent : null;
     if (endpoint) at(endpoint).leadIds.push(l.id);
     return { ...l, endpoint };
   });
-  const endpoints = [...byPath.values()].sort((a, b) => Number(b.leadIds.length > 0) - Number(a.leadIds.length > 0) || b.seen - a.seen || a.path.localeCompare(b.path));
+  const endpoints = [...byPath.values()].filter((e) => e.leadIds.length || exists.has(e.path)).sort((a, b) => Number(b.leadIds.length > 0) - Number(a.leadIds.length > 0) || b.seen - a.seen || a.path.localeCompare(b.path));
   return { leads, endpoints };
 }

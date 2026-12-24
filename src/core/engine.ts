@@ -40,7 +40,9 @@ export interface BrowserControl {
   open(profile: string, url?: string): Promise<{ profile: string; browser: string; pid: number | undefined }>;
 }
 
-export const DEFAULT_TASK: TaskState = { mode: 'assist', limits: null, used: { requests: 0, spendUsd: 0 }, takenOver: false, takeoverLogId: null };
+/** A new project is agent-first: the agent may send, inside limits, as soon as the tester has put a target in scope. */
+export const DEFAULT_LIMITS = { maxRequests: 500, maxRatePerSec: 10, maxSpendUsd: 5 };
+export const DEFAULT_TASK: TaskState = { mode: 'auto', limits: DEFAULT_LIMITS, used: { requests: 0, spendUsd: 0 }, takenOver: false, takeoverLogId: null };
 
 /**
  * The action layer. The interface, the built-in agent and outside agents all call `dispatch`,
@@ -80,8 +82,11 @@ export class Engine extends EventEmitter {
   }
 
   /** Why a request needs the tester's approval before an agent may send it, or null. */
+  get confirmChanges(): boolean { return this.store.kvGet('confirmChanges', false); }
+
   approvalReason(t: { url: string; method: string }): string | null {
-    if (!SAFE_METHODS.has(t.method.toUpperCase())) return `${t.method} ${t.url} may change data`;
+    // Off by default so the agent can work end to end; the tester can turn it on. Sensitive endpoints always ask.
+    if (this.confirmChanges && !SAFE_METHODS.has(t.method.toUpperCase())) return `${t.method} ${t.url} may change data`;
     if (this.isSensitive(t.url)) return `${t.url} is marked sensitive`;
     return null;
   }
@@ -120,7 +125,7 @@ export class Engine extends EventEmitter {
             const targets = def.targets?.(this, params) ?? [];
             const scope = this.scope;
             const out = targets.find((t) => !inScope(scope, t.url));
-            if (out) return block(`Out of scope: ${out.url}`);
+            if (out) return block(scope.include.length ? `Out of scope: ${out.url}` : `Out of scope: ${out.url}. Nothing is in scope yet. Only the tester can add a target: ask them which one they are allowed to test.`);
             if (task.used.requests + targets.length > task.limits.maxRequests) {
               return block(`Request limit reached: ${task.used.requests} of ${task.limits.maxRequests} used, this action needs ${targets.length}.`);
             }

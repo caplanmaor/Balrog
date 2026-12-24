@@ -96,21 +96,23 @@ export function registerActions(e: Engine) {
   e.define({
     name: 'task.get', tool: 'agent', effect: 'read', schema: none,
     description: 'Read the control mode, limits, usage, whether the tester has taken over, and the last hand-back note.',
-    run: (e) => ({ result: { ...e.task, lastHandBack: e.store.kvGet('lastHandBack', null) } }),
+    run: (e) => ({ result: { ...e.task, confirmChanges: e.confirmChanges, lastHandBack: e.store.kvGet('lastHandBack', null) } }),
   });
   e.define({
     name: 'task.setMode', tool: 'agent', effect: 'control',
     schema: z.object({ mode: z.enum(['manual', 'assist', 'auto']) }),
-    description: 'Switch between Manual, Assist and Auto. Auto needs a scope and limits first.',
+    description: 'Switch between Manual, Assist and Auto. Auto needs limits.',
     run: (e, p) => {
       const t = e.task;
-      if (p.mode === 'auto') {
-        if (!e.scope.include.length) throw new BlockedError('Auto needs a scope. Add at least one in-scope host first.');
-        if (!t.limits) throw new BlockedError('Auto needs a request limit. Set the task limits first.');
-      }
+      if (p.mode === 'auto' && !t.limits) throw new BlockedError('Auto needs a request limit. Set the task limits first.');
       e.task = { ...t, mode: p.mode };
       return { detail: `${t.mode} -> ${p.mode}` };
     },
+  });
+  e.define({
+    name: 'task.setConfirmChanges', tool: 'agent', effect: 'control', schema: z.object({ on: z.boolean() }),
+    description: 'Whether agent requests that may change data (anything but GET, HEAD and OPTIONS) wait for the tester. Sensitive endpoints always wait.',
+    run: (e, p) => { e.store.kvSet('confirmChanges', p.on); e.changed('task'); return { detail: p.on ? 'ask first' : 'do not ask' }; },
   });
   e.define({
     name: 'task.setLimits', tool: 'agent', effect: 'control',
@@ -392,6 +394,25 @@ export function registerActions(e: Engine) {
     },
   });
   e.define({
+    name: 'access.adoptSession', tool: 'access', effect: 'draft',
+    schema: z.object({
+      name: z.string().regex(/^[\w -]{1,40}$/).describe('The test user to create or update, such as "User A".'),
+      requestId: z.number().int().describe('A recorded request that was sent as this user. Its cookies and authorization headers become the user\'s session.'),
+      markers: z.array(z.string().min(3)).max(10).optional().describe('Strings only this user owns, such as their email, as seen in their own responses. A finding is confirmed when the other user receives one.'),
+    }),
+    description: 'Make a test user for the Access Tester from a request already recorded as that user, so a two-user replay can run without the tester setting it up. The session is copied inside the app; you never see or type it. Does not sign anyone in.',
+    run: (e, p) => {
+      const r = e.store.getRequest(p.requestId);
+      if (!r) throw new Error(`No request ${p.requestId}`);
+      const auth = authHeadersOf(r.reqHeaders);
+      if (!Object.keys(auth).length) throw new BlockedError(`Request ${p.requestId} carries no cookie or authorization header, so there is no session to adopt.`);
+      const ids = { ...e.identities } as Record<string, Identity>;
+      const prev = ids[p.name] ?? { markers: [], auth: {} };
+      ids[p.name] = { markers: p.markers ?? prev.markers, auth: { ...prev.auth, [r.host]: auth } };
+      return { result: { name: p.name, host: r.host, headers: Object.keys(auth), markers: ids[p.name].markers }, undo: kvSetting(e, 'identities', ids, 'access'), detail: `${p.name} from request ${p.requestId}` };
+    },
+  });
+  e.define({
     name: 'access.candidates', tool: 'access', effect: 'read',
     schema: z.object({ owner: z.string(), host: z.string().optional(), includeUnsafe: z.boolean().default(false), limit: z.number().int().max(1000).default(300) }),
     description: 'In-scope requests the owner made through the proxy, one per distinct method and URL, with the values that look like object IDs. These are the candidates for a two-user replay.',
@@ -491,6 +512,34 @@ export function registerActions(e: Engine) {
       const f = e.store.getFinding(p.id);
       if (!f) throw new Error(`No finding ${p.id}`);
       return { result: { ...f, requests: f.requestIds.map((id) => e.store.getRequest(id)).filter(Boolean).map((r) => viewRequest(r!, 50_000)) } };
+    },
+  });
+  e.define({
+    name: 'findings.proveReflection', tool: 'findings', effect: 'draft', schema: z.object({ requestId: z.number().int() }),
+    description: 'Prove reflected input (the basis of reflected XSS) from a request already sent. A fixed rule checks that the response is an HTML page and contains, unchanged, a parameter value from the request that includes an HTML tag such as <script>alert(1)</script>. If it does, a confirmed finding is created; pass leadId to put it on the lead. Sends nothing.',
+    run: (e, p, actor, _reason, ctx) => {
+      const r = e.store.getRequest(p.requestId);
+      if (!r) throw new Error(`No request ${p.requestId}`);
+      const type = (r.respHeaders.find(([k]) => k.toLowerCase() === 'content-type')?.[1] ?? r.mime ?? '').toLowerCase();
+      if (!type.includes('html')) throw new BlockedError(`Request ${r.id} did not return an HTML page (content type: ${type || 'none'}), so a tag in it would not run in a browser.`);
+      const params: [string, string][] = [];
+      const query = r.path.includes('?') ? r.path.slice(r.path.indexOf('?') + 1) : '';
+      try { params.push(...new URLSearchParams(query)); } catch { /* not a query string */ }
+      if (/x-www-form-urlencoded/i.test(r.reqHeaders.find(([k]) => k.toLowerCase() === 'content-type')?.[1] ?? '')) {
+        try { params.push(...new URLSearchParams(r.reqBody.toString('utf8'))); } catch { /* not a form */ }
+      }
+      const body = r.respBody.toString('utf8');
+      const hit = params.find(([, v]) => v.length >= 6 && /<[a-zA-Z][^<>]*>/.test(v) && body.includes(v));
+      if (!hit) throw new BlockedError(`No parameter of request ${r.id} that contains an HTML tag came back unchanged in the page. Send one whose value includes a tag, such as <script>alert(1)</script>, then try again.`);
+      const where = `${r.method} ${r.host}${r.path.split('?')[0]}`;
+      const id = e.store.addFinding({
+        author: actorLabel(actor), kind: 'reflection', title: `Reflected input: ${where} (${hit[0]})`, status: 'confirmed',
+        proof: `The page returned the value of "${hit[0]}" unchanged, HTML tag included: ${hit[1].slice(0, 120)}`,
+        evidence: { labels: ['The request, and the page that echoed it'], markersFound: [hit[1]], param: hit[0] },
+        requestIds: [r.id], leadId: ctx.leadId,
+      });
+      e.changed('findings', 'leads');
+      return { result: e.store.getFinding(id), detail: `finding ${id}` };
     },
   });
   e.define({

@@ -173,9 +173,11 @@ export function registerMoreActions(e: Engine) {
       parentId: z.number().int().nullable().default(null), note: z.string().max(2000).default(''),
       endpoint: z.string().max(300).nullable().default(null).describe('The path this lead concerns, with ids written as {id}, like /api/orders/{id}. It places the lead on the map before anything is sent.'),
     }),
-    description: 'Add a node to the research graph: an area (part of the target or stack), a lead (one idea to test) or a group. Pass the returned id as `leadId` on the actions that test it.',
+    description: 'Add a lead to the research map: one idea to test, on one endpoint. Pass the returned id as `leadId` on the actions that test it. The map groups leads by endpoint, so do not add areas or groups to organise them.',
     run: (e, p, actor) => {
       if (p.parentId !== null && !e.store.getLead(p.parentId)) throw new Error(`No lead ${p.parentId}`);
+      // Endpoints do the grouping now. An agent's node is always a lead, so nothing it works on can end up off the map.
+      if (actor.kind === 'agent') p.kind = 'lead';
       const lead = e.store.addLead({ ...p, endpoint: p.endpoint ? normalizeEndpoint(p.endpoint) : null, author: actorLabel(actor), placedByTester: actor.kind === 'tester' });
       e.changed('leads');
       return { result: lead, detail: `lead ${lead.id}: ${lead.title}` };

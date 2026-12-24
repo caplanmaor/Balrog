@@ -15,7 +15,8 @@ export interface ChatItem {
 export type Provider = 'openrouter' | 'anthropic';
 const AGENT_NAME = 'built-in';
 const DEFAULT_MODEL: Record<Provider, string> = { openrouter: 'qwen/qwen3-coder', anthropic: 'claude-opus-5-6' };
-const MAX_STEPS = 30;
+/** A backstop against a loop that never ends. The request and spend limits are what normally stop a run. */
+const MAX_STEPS = 250;
 const MAX_TOOL_TEXT = 30_000;
 /** USD per million tokens, input and output. Used for the spend limit when the provider does not report a cost. */
 const ANTHROPIC_PRICES: Record<string, [number, number]> = {
@@ -136,7 +137,8 @@ export class BuiltInAgent {
   }
   private state(): string {
     const task = this.engine.task;
-    return `Current mode: ${task.mode}.${task.limits ? ` Requests used: ${task.used.requests} of ${task.limits.maxRequests}.` : ''}`;
+    const scope = this.engine.scope.include.map((r) => `${r.host}${r.port ? `:${r.port}` : ''}${r.pathPrefix ?? ''}`).join(', ');
+    return `Current mode: ${task.mode}. In scope: ${scope || 'nothing yet, so no request can be sent; ask the tester which target they may test'}.${task.limits ? ` Requests used: ${task.used.requests} of ${task.limits.maxRequests}.` : ''}`;
   }
   /** The mode travels with the tester's message, so the system prompt stays byte-stable and cached. */
   private withState(text: string): string { return `${text}\n\n[${this.state()}]`; }

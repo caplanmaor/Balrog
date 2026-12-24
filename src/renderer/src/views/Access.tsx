@@ -124,7 +124,7 @@ function Markers({ name, markers }: { name: string; markers: string[] }) {
 function FindingView({ id, back, go }: { id: number; back: () => void; go: ViewProps['go'] }) {
   const [f] = useLive<any>(() => act('findings.get', { id }), ['findings'], [id]);
   if (!f) return <div className="empty">Loading...</div>;
-  const labels = [`As ${f.evidence.owner} (owner)`, `As ${f.evidence.other}`, 'Signed out'];
+  const labels: string[] = f.evidence.labels ?? [`As ${f.evidence.owner} (owner)`, `As ${f.evidence.other}`, 'Signed out'];
   return (
     <div className="stack">
       <div className="toolbar">

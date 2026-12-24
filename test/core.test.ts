@@ -124,7 +124,20 @@ describe('Request Sender', () => {
 
 describe('shared control', () => {
   let tabId = 0;
+  it('a new project is agent-first, and nothing is sent until the tester puts a target in scope', async () => {
+    const task = (await engine.dispatch(TESTER, 'task.get')).result as any;
+    expect(task).toMatchObject({ mode: 'auto', confirmChanges: false });
+    expect(task.limits.maxRequests).toBeGreaterThan(0);
+    const tab = await engine.dispatch(AGENT, 'sender.createTab', { target: T(), raw: raw('GET /echo?first=1') }, { reason: 'first look' });
+    hits = [];
+    const send = await engine.dispatch(AGENT, 'sender.send', { tabId: (tab.result as any).id }, { reason: 'send it' });
+    expect(send.status).toBe('blocked');
+    expect(send.message).toMatch(/Nothing is in scope yet/);
+    expect(hits).toEqual([]);
+    await engine.dispatch(TESTER, 'sender.closeTab', { id: (tab.result as any).id });
+  });
   it('Assist: the agent may draft but not send', async () => {
+    await engine.dispatch(TESTER, 'task.setMode', { mode: 'assist' });
     const noReason = await engine.dispatch(AGENT, 'sender.createTab', { target: T(), raw: raw('GET /echo?qty=1') });
     expect(noReason.status).toBe('error');
     const tab = await engine.dispatch(AGENT, 'sender.createTab', { target: T(), raw: raw('GET /echo?qty=1') }, { reason: 'try a quantity' });
@@ -149,10 +162,8 @@ describe('shared control', () => {
       expect((await engine.dispatch(AGENT, name, params, { reason: 'x' })).status).toBe('blocked');
     }
   });
-  it('Auto needs scope and limits', async () => {
-    expect((await engine.dispatch(TESTER, 'task.setMode', { mode: 'auto' })).status).toBe('blocked');
+  it('Auto runs inside the scope and limits the tester sets', async () => {
     await engine.dispatch(TESTER, 'scope.set', { include: [{ host: '127.0.0.1', port, pathPrefix: '/echo' }, { host: '127.0.0.1', port, pathPrefix: '/api/' }] });
-    expect((await engine.dispatch(TESTER, 'task.setMode', { mode: 'auto' })).status).toBe('blocked');
     await engine.dispatch(TESTER, 'task.setLimits', { maxRequests: 12, maxRatePerSec: 50, maxSpendUsd: 1 });
     expect((await engine.dispatch(TESTER, 'task.setMode', { mode: 'auto' })).status).toBe('ok');
   });
@@ -168,6 +179,7 @@ describe('shared control', () => {
     expect(hits).toEqual([]);
   });
   it('a request that may change data waits for approval, and the approval is single use', async () => {
+    await engine.dispatch(TESTER, 'task.setConfirmChanges', { on: true });
     const tab = await engine.dispatch(AGENT, 'sender.createTab', { target: T(), raw: raw('POST /echo', 'Content-Type: text/plain\n') + 'hi' }, { reason: 'post' });
     const id = (tab.result as any).id;
     hits = [];

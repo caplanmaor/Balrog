@@ -3,7 +3,7 @@
 A free, open source desktop proxy for web security testing, where a person and an AI agent drive the same tools.
 Every control the agent uses is also a manual control, and the app is fully usable with AI switched off.
 
-![A confirmed access control finding with all three request and response pairs](docs/finding.png)
+![A confirmed finding: the proof rule that passed, with the request and response behind it](docs/finding.png)
 
 ![The Research tab: the agent on the left, the map of endpoints and leads on the right](docs/research-graph.png)
 
@@ -21,7 +21,8 @@ npm run build && npm start
 ### Try the two-user access test
 
 ```
-node scripts/demo-target.mjs
+node scripts/demo-target.mjs   # one small shop on :4010
+node scripts/vuln-lab.mjs      # two fuller apps to try the agent on: Notes on :4020 (cookie sessions), Desk on :4030 (bearer tokens)
 ```
 
 1. In **Settings**, add `127.0.0.1:4010` to the scope.
@@ -54,7 +55,10 @@ TypeScript throughout: Electron shell, React interface, Node core.
 - Traffic history with full-text search, author filter, intercept, and match and replace.
 - Request Sender with tabs, raw bytes, and field-level pins: a tester edit to a tab an agent worked on pins that field, and the agent has to work around it.
 - Access Tester: two profiles to a proven IDOR. A finding is confirmed only when the other user's response contains the owner's data.
-- Manual, Assist and Auto modes, take over (F9) and hand back, approvals for requests that may change data, request and rate limits, action log with undo for settings and tab edits.
+- Agent-first by default. You name a target and confirm you may test it (the first-run prompt, or a one-click card when you mention a new target in chat); the agent then maps it, signs in with the test accounts you give it, tests, and proves what it can, without waiting on you. What it cannot do is enforced in code: it sends only to targets in scope, cannot change the scope, stays inside the request, rate and spend limits (500 requests, 10 a second and $5 unless you change them), and stops at once on take over (F9).
+- Requests that may change data are sent without asking by default. Settings has "Ask me before requests that may change data", and endpoints you mark sensitive always ask. Settings can also put the agent back to preparing requests for you to send, or to reading only.
+- Two fixed proof rules, both outside the model: the two-user Access Tester run, which the agent can drive itself from sessions it already holds (`access.adoptSession`), and reflected input (`findings.proveReflection`), which confirms only when an HTML page returns a tag from the request unchanged.
+- Take over and hand back, request and rate limits, action log with undo for settings and tab edits.
 - Bulk Sender: marked positions, sniper, battering ram, pitchfork and cluster bomb, payload lists, rate, match rules, and results grouped with the rarest response first. An agent's attack is checked against scope and the request limit before the first byte, and take over stops it mid-run.
 - Research tab, the first screen. On the left, the agent: its conclusion so far, its steps (each opens to the actions behind it), and one card for whatever is waiting on you, either an approval or requests it prepared for you to send. On the right, the map: every endpoint seen in scope, including the ones nobody has tested, and the leads on each. It can be read as a graph or as a list, filtered and searched.
 - A lead counts as tested only if requests were sent for it, whoever pressed send. What the requests showed is recorded as a claim and shown as "evidence found, not proven". Only a two-user Access Tester run turns a lead red: "Prove with Access Tester" on a lead ticks the owner's requests for that endpoint and puts the result back on the lead. Dead ends stay on the map, dashed, with their reason.

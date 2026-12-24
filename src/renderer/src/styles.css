@@ -49,6 +49,24 @@ code { font-family: var(--mono); font-size: 12.5px; }
 .menu-wrap { position: relative; }
 .menu { position: absolute; left: 0; top: calc(100% + 6px); width: 210px; padding: 6px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); box-shadow: var(--shadow); display: flex; flex-direction: column; z-index: 20; }
 .menu .tab { justify-content: space-between; }
+.menu.projects { left: auto; right: 0; width: 360px; padding: 8px; gap: 2px; }
+.menu-label { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); padding: 4px 8px 6px; }
+.plist { display: flex; flex-direction: column; gap: 2px; max-height: 340px; overflow-y: auto; }
+.prow { display: flex; align-items: center; gap: 4px; padding: 2px 4px 2px 0; border-radius: 8px; min-height: 48px; }
+.prow:hover, .prow:focus-within { background: var(--hover); }
+.prow.current { background: var(--accent-soft); }
+.prow .pmain { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 6px 8px; border: 0; background: transparent; text-align: left; color: var(--text); font-size: 13px; border-radius: 8px; }
+.prow .pmain b { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.prow.current .pmain b { color: var(--accent-ink); }
+.prow .psub { font-size: 12px; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prow .pact { border: 0; background: transparent; color: var(--muted); font-size: 12px; padding: 4px 6px; border-radius: 6px; opacity: 0; }
+.prow:hover .pact, .prow:focus-within .pact { opacity: 1; }
+.prow .pact:hover { color: var(--text); background: var(--panel); }
+.prow input { flex: 1; min-height: 34px; margin: 4px 0 4px 6px; }
+.prow .psub.wrap { white-space: normal; }
+.menu-note { font-size: 12px; color: var(--muted); padding: 6px 8px 0; }
+.menu-foot { display: flex; gap: 6px; padding: 8px 4px 2px; margin-top: 4px; border-top: 1px solid var(--line); }
+.target .mono { font-size: 12px; }
 .badge { background: var(--agent); color: #fff; font-size: 10px; font-weight: 700; padding: 1px 7px; border-radius: 999px; }
 .target { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 7px; }
 .target b { color: var(--text); font-weight: 600; }

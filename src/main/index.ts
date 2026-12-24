@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { isGithubUrl, sourceName } from '../core/source.js';
-import { BrowserLauncher, Engine, McpServer, Proxy, TESTER, TokenStore, findBrowser } from '../core/index.js';
+import { BrowserLauncher, Engine, McpServer, Projects, Proxy, TESTER, TokenStore, findBrowser } from '../core/index.js';
 import { BuiltInAgent } from './agent.js';
 import { installTlsCompat } from './tlsCompat.js';
 
@@ -19,22 +19,38 @@ async function main() {
   installTlsCompat();
   await app.whenReady();
   const dataDir = app.getPath('userData');
-  const projectsDir = path.join(dataDir, 'projects');
-  fs.mkdirSync(projectsDir, { recursive: true });
-
-  const engine = new Engine(path.join(projectsDir, 'default.balrog'));
+  const projects = new Projects(dataDir);
+  const engine = new Engine(projects.pathOf(projects.open(projects.current.id).id));
   const proxy = new Proxy(engine, dataDir);
   const tokens = new TokenStore(dataDir);
   const mcp = new McpServer(engine, tokens);
   const agent = new BuiltInAgent(engine, dataDir);
   engine.services.proxy = proxy;
-  engine.services.browser = new BrowserLauncher(proxy, path.join(dataDir, 'profiles'));
+  // Earlier versions kept one set of browser profiles for the one project there was.
+  const oldProfiles = path.join(dataDir, 'profiles');
+  if (fs.existsSync(oldProfiles) && !fs.existsSync(projects.profilesOf(projects.current.id))) { try { fs.renameSync(oldProfiles, projects.profilesOf(projects.current.id)); } catch { /* in use: leave it */ } }
+  const browser = new BrowserLauncher(proxy, projects.profilesOf(projects.current.id));
+  engine.services.browser = browser;
+  const targetOf = () => { const r = engine.scope.include[0]; return r ? `${r.host}${r.port ? `:${r.port}` : ''}${engine.scope.include.length > 1 ? ` +${engine.scope.include.length - 1}` : ''}` : engine.store.kvGet<{ name: string }[]>('sources', [])[0]?.name ?? null; };
+  /** One project is open at a time: the agent and anything in flight stop, then everything points at the other project. */
+  const openProject = async (id: string) => {
+    projects.note(targetOf());
+    await agent.quiesce();
+    proxy.reset();
+    engine.open(projects.pathOf(projects.open(id).id));
+    browser.profilesDir = projects.profilesOf(id);
+    agent.reload();
+    win?.webContents.reload();
+  };
 
   const startup: string[] = [];
   await listenWithFallback((p) => proxy.start(p), 8080).catch((e) => startup.push(`Proxy did not start: ${e.message}`));
   await listenWithFallback((p) => mcp.start(p), 8765).catch((e) => startup.push(`MCP server did not start: ${e.message}`));
 
-  engine.on('event', (event) => win?.webContents.send('event', event));
+  engine.on('event', (event: { type: string; topics?: string[] }) => {
+    if (event.type === 'changed' && event.topics?.some((t) => t === 'scope' || t === 'source')) { projects.note(targetOf()); event.topics.push('projects'); }
+    win?.webContents.send('event', event);
+  });
 
   // The interface is one more caller of the action layer, always as the tester.
   ipcMain.handle('action', (_e, name: string, params: unknown) => engine.dispatch(TESTER, name, params));
@@ -44,6 +60,11 @@ async function main() {
       version: app.getVersion(), proxy: proxy.status(), mcpPort: mcp.port, caCertPath: proxy.caCertPath(), browser: findBrowser()?.name ?? null,
       startup, platform: process.platform,
     }),
+    'projects.list': () => { projects.note(targetOf()); return projects.list(); },
+    'projects.create': async (name?: string) => { const p = projects.create(name); await openProject(p.id); return p; },
+    'projects.open': async (id: string) => { if (id !== projects.current.id) await openProject(id); },
+    'projects.rename': (id: string, name: string) => { projects.rename(id, name); engine.changed('projects'); },
+    'projects.remove': (id: string) => { projects.remove(id); engine.changed('projects'); },
     'tokens.list': () => tokens.list(),
     'tokens.create': (name: string) => tokens.create(name),
     'tokens.revoke': (name: string) => tokens.revoke(name),

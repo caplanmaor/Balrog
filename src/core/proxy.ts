@@ -115,11 +115,18 @@ export class Proxy implements ProxyControl {
     this.engine.changed('proxy');
   }
 
-  async stop() {
+  /** Forgets everything tied to the open project: held requests go on, requests in flight are not recorded, and test browsers lose their connection. */
+  reset() {
     for (const h of this.held.values()) h.resolve({ decision: 'forward' });
     this.held.clear();
+    this.pending.clear();
     for (const f of this.forwarders.values()) f.server.close();
     this.forwarders.clear();
+    this.profileBySocket.clear();
+  }
+
+  async stop() {
+    this.reset();
     await this.server?.stop();
     this.server = null;
     this.port = null;

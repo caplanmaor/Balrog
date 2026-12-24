@@ -5,6 +5,7 @@ import { TrafficView } from './views/Traffic';
 import { SenderView } from './views/Sender';
 import { AccessView } from './views/Access';
 import { BulkView } from './views/Bulk';
+import { ProjectMenu } from './views/Projects';
 import { SiteMapView, DecoderView, CompareView, HistoryView } from './views/Tools';
 import { SettingsView } from './views/Settings';
 
@@ -31,6 +32,7 @@ export function App() {
   const toolsRef = useRef<HTMLDivElement>(null);
   const [task] = useLive<any>(() => act('task.get'), ['task']);
   const [info] = useLive<any>(() => app('info'), ['proxy']);
+  const [agentState] = useLive<any>(() => app('agent.settings'), ['chat']);
   const [scope] = useLive<any>(() => act('scope.get'), ['scope', 'settings', 'task']);
   const [project, reloadProject] = useLive<any>(() => act('project.info'), ['settings']);
 
@@ -74,7 +76,7 @@ export function App() {
   const rule = scope?.scope.include[0];
   const mode: string = task?.mode ?? 'auto';
   const [target, setTarget] = useState('');
-  const named = targetsIn(target);
+  const named = targetsIn(target, false);
   const repos = reposIn(target);
   const [sources] = useLive<any[]>(() => act('source.list'), ['source']);
   const [busy, setBusy] = useState(false);
@@ -114,10 +116,8 @@ export function App() {
           </nav>
         </div>
         <div className="controls">
-          <button className="target tab" onClick={() => go({ tool: 'settings' })} title={info?.proxy.running ? `The agent sends requests only to these targets. Click to change them. Proxy on 127.0.0.1:${info.proxy.port}.` : 'The proxy is stopped. Click to open Settings.'}>
-            {!info?.proxy.running && <span className="dot" />}
-            {!info?.proxy.running ? <b>Proxy stopped</b> : rule ? <><span className="muted">Testing</span> <span className="mono">{rule.host}{rule.port ? `:${rule.port}` : ''}</span>{scope.scope.include.length > 1 ? ` +${scope.scope.include.length - 1}` : ''}</> : <span className="muted">{sources?.length ? 'Code only' : 'No target yet'}</span>}{sources?.length ? <span className="chip" title={`The agent can read: ${sources.map((s) => s.name).join(', ')}`}>code</span> : null}
-          </button>
+          <ProjectMenu proxyDown={!!info && !info.proxy.running} agentRunning={!!agentState?.running} onScope={() => go({ tool: 'settings' })} />
+          {sources?.length ? <span className="chip" title={`The agent can read: ${sources.map((s) => s.name).join(', ')}`}>code</span> : null}
           <div className="tw">
             <button className="tab agent-mode" onClick={() => go({ tool: 'settings' })}><span className={!task?.takenOver && mode === 'auto' ? 'dot agent' : 'dot off'} />{task?.takenOver ? 'Agent paused' : MODE[mode][0]}</button>
             <div className="tip right">

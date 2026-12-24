@@ -56,14 +56,15 @@ export function useLive<T>(load: () => Promise<T>, topics: string[], deps: unkno
 }
 
 /** Targets named in free text: full URLs, or host:port / IP forms. Returned as scope rules with a URL to check each against the scope. */
-export function targetsIn(text: string): { label: string; url: string; rule: { host: string; port?: number } }[] {
+export function targetsIn(text: string, prose = true): { label: string; url: string; rule: { host: string; port?: number } }[] {
   const out = new Map<string, { label: string; url: string; rule: { host: string; port?: number } }>();
   const re = /\bhttps?:\/\/[^\s"'<>)\]]+|\b(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|(?:[a-z0-9-]+\.)+[a-z]{2,})(?::\d{2,5})?(?=[\s/,;)]|$)/gi;
   for (const m of text.matchAll(re)) {
     const raw = m[0].replace(/[.,;:]+$/, '');
     if (/^https?:\/\/(www\.)?github\.com\//i.test(raw)) continue; // a repository is source to read, not a target to send requests to
     // A bare word with a dot is only a target when it has a port or is an address; "shop.test" in prose is too easy to hit by accident.
-    if (!/^https?:/i.test(raw) && !/:\d+$/.test(raw) && !/^(localhost|\d)/i.test(raw)) continue;
+    // In a field that only takes targets, a bare host such as staging.example.com is one.
+    if (prose && !/^https?:/i.test(raw) && !/:\d+$/.test(raw) && !/^(localhost|\d)/i.test(raw)) continue;
     try {
       const u = new URL(/^https?:/i.test(raw) ? raw : `http://${raw}`);
       const label = u.port ? `${u.hostname}:${u.port}` : u.hostname;

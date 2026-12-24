@@ -35,7 +35,7 @@ export function findBrowser(): { name: string; path: string } | null {
  * and the tester's everyday profile is never opened.
  */
 export class BrowserLauncher implements BrowserControl {
-  constructor(private proxy: ProxyControl, private profilesDir: string) {}
+  constructor(private proxy: ProxyControl, public profilesDir: string) {}
 
   async open(profile: string, url?: string) {
     const browser = findBrowser();

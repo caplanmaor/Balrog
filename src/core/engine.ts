@@ -49,8 +49,8 @@ export const DEFAULT_TASK: TaskState = { mode: 'auto', limits: DEFAULT_LIMITS, u
  * and every safety rule is enforced here, in code, outside any model.
  */
 export class Engine extends EventEmitter {
-  readonly store: Store;
-  readonly redactor: Redactor;
+  store: Store;
+  redactor: Redactor;
   readonly actions = new Map<string, ActionDef>();
   services: { proxy?: ProxyControl; browser?: BrowserControl } = {};
   private nextSendAt = 0;
@@ -63,6 +63,17 @@ export class Engine extends EventEmitter {
     this.redactor = new Redactor(this.store);
     registerActions(this);
     registerMoreActions(this);
+  }
+
+  /** Closes the open project and opens another. Work in flight is stopped first; nothing carries over. */
+  open(dbPath: string) {
+    for (const r of this.running.values()) r.cancelled = true;
+    this.running.clear();
+    this.store.close();
+    this.store = new Store(dbPath);
+    this.redactor = new Redactor(this.store);
+    this.nextSendAt = 0;
+    this.emit('event', { type: 'project' });
   }
 
   define<S extends z.ZodType>(def: ActionDef<S>) { this.actions.set(def.name, def as unknown as ActionDef); }

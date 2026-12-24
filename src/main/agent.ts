@@ -38,33 +38,56 @@ export class BuiltInAgent {
   private pending: string[] = [];
 
   constructor(private engine: Engine, private dataDir: string) {
-    this.api = engine.store.kvGet<any[]>('chat.api', []);
-    this.claude = engine.store.kvGet<Anthropic.Beta.BetaMessageParam[]>('chat.claude', []);
+    this.reload();
   }
 
+  /** Stops and picks up the conversation of the project that is now open. */
+  private gen = 0;
+  private run: Promise<void> = Promise.resolve();
+  /** Stops the agent and waits, briefly, for the run to finish saving into the project it belongs to. */
+  async quiesce() {
+    this.stop();
+    await Promise.race([this.run, new Promise((r) => setTimeout(r, 3000))]);
+  }
+  reload() {
+    this.gen++;
+    this.abort?.abort(); this.abort = null; this.pending = [];
+    this.api = this.engine.store.kvGet<any[]>('chat.api', []);
+    this.claude = this.engine.store.kvGet<Anthropic.Beta.BetaMessageParam[]>('chat.claude', []);
+  }
+  private prefFile() { return path.join(this.dataDir, 'agent.json'); }
+  private pref<T>(key: string, def: T): T {
+    try { const v = JSON.parse(fs.readFileSync(this.prefFile(), 'utf8'))[key]; if (v !== undefined && v !== null) return v as T; } catch { /* none saved */ }
+    return this.engine.store.kvGet<T>(key, def); // where earlier versions kept it
+  }
+  private setPref(key: string, value: unknown) {
+    let all: Record<string, unknown> = {};
+    try { all = JSON.parse(fs.readFileSync(this.prefFile(), 'utf8')); } catch { /* none saved */ }
+    fs.writeFileSync(this.prefFile(), JSON.stringify({ ...all, [key]: value }, null, 2));
+  }
   private keyFile(p: Provider) { return path.join(this.dataDir, `${p}.key`); }
   private key(p: Provider): string | null {
     try { return safeStorage.decryptString(fs.readFileSync(this.keyFile(p))); } catch { /* none saved */ }
     return (p === 'anthropic' ? process.env.ANTHROPIC_API_KEY : process.env.OPENROUTER_API_KEY) || null;
   }
   provider(): Provider {
-    const set = this.engine.store.kvGet<Provider | null>('agent.provider', null);
+    const set = this.pref<Provider | null>('agent.provider', null);
     if (set) return set;
     return !this.key('openrouter') && this.key('anthropic') ? 'anthropic' : 'openrouter';
   }
-  setProvider(p: Provider) { this.engine.store.kvSet('agent.provider', p === 'anthropic' ? 'anthropic' : 'openrouter'); this.engine.changed('chat'); }
+  setProvider(p: Provider) { this.setPref('agent.provider', p === 'anthropic' ? 'anthropic' : 'openrouter'); this.engine.changed('chat'); }
   setKey(key: string) {
     const file = this.keyFile(this.provider());
     if (!key.trim()) { fs.rmSync(file, { force: true }); return; }
     if (!safeStorage.isEncryptionAvailable()) throw new Error('The operating system credential store is not available, so the key was not saved.');
     fs.writeFileSync(file, safeStorage.encryptString(key.trim()), { mode: 0o600 });
   }
-  private model(): string { const p = this.provider(); return this.engine.store.kvGet(`agent.model.${p}`, DEFAULT_MODEL[p]); }
+  private model(): string { const p = this.provider(); return this.pref(`agent.model.${p}`, DEFAULT_MODEL[p]); }
   settings() {
     const provider = this.provider();
     return { provider, hasKey: !!this.key(provider), keySaved: fs.existsSync(this.keyFile(provider)), model: this.model(), running: !!this.abort };
   }
-  setModel(model: string) { const p = this.provider(); this.engine.store.kvSet(`agent.model.${p}`, model.trim() || DEFAULT_MODEL[p]); }
+  setModel(model: string) { const p = this.provider(); this.setPref(`agent.model.${p}`, model.trim() || DEFAULT_MODEL[p]); }
 
   async models(): Promise<{ id: string; name: string }[]> {
     if (this.provider() === 'anthropic') {
@@ -106,6 +129,9 @@ export class BuiltInAgent {
       return;
     }
     const abort = (this.abort = new AbortController());
+    const gen = this.gen;
+    let done!: () => void;
+    this.run = new Promise<void>((r) => { done = r; });
     this.engine.changed('chat');
     try {
       if (provider === 'anthropic') { this.claude.push({ role: 'user', content: this.withState(text) }); await this.loopClaude(abort.signal); }
@@ -113,6 +139,9 @@ export class BuiltInAgent {
     } catch (err) {
       if (!abort.signal.aborted) this.push({ role: 'note', text: `Agent stopped: ${describe(err)}` });
     } finally {
+      done();
+      // The project was switched while this run was unwinding: nothing of it belongs in the project now open.
+      if (gen !== this.gen) { this.reload(); return; }
       if (this.abort === abort) this.abort = null;
       this.engine.store.kvSet('chat.api', this.api.slice(-80));
       this.engine.store.kvSet('chat.claude', this.claude);

@@ -4,6 +4,7 @@ interface Bridge {
   action(name: string, params?: unknown): Promise<{ status: string; result?: any; message?: string; logId?: number; approvalId?: number }>;
   app(method: string, ...args: unknown[]): Promise<any>;
   on(cb: (event: any) => void): () => void;
+  pathOf(file: File): string;
 }
 declare global { interface Window { balrog: Bridge } }
 
@@ -60,6 +61,7 @@ export function targetsIn(text: string): { label: string; url: string; rule: { h
   const re = /\bhttps?:\/\/[^\s"'<>)\]]+|\b(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|(?:[a-z0-9-]+\.)+[a-z]{2,})(?::\d{2,5})?(?=[\s/,;)]|$)/gi;
   for (const m of text.matchAll(re)) {
     const raw = m[0].replace(/[.,;:]+$/, '');
+    if (/^https?:\/\/(www\.)?github\.com\//i.test(raw)) continue; // a repository is source to read, not a target to send requests to
     // A bare word with a dot is only a target when it has a port or is an address; "shop.test" in prose is too easy to hit by accident.
     if (!/^https?:/i.test(raw) && !/:\d+$/.test(raw) && !/^(localhost|\d)/i.test(raw)) continue;
     try {
@@ -70,6 +72,25 @@ export function targetsIn(text: string): { label: string; url: string; rule: { h
   }
   return [...out.values()];
 }
+/** GitHub repository links in free text. */
+export function reposIn(text: string): string[] {
+  return [...new Set([...text.matchAll(/https:\/\/github\.com\/[A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*/g)].map((m) => m[0].replace(/\.git$/, '').replace(/[.,;:]+$/, '')))];
+}
+/** Adds source code for the agent to read: a GitHub link is cloned, a dropped file or folder is added where it is. Says what happened. */
+export async function addSource(from: string | File): Promise<boolean> {
+  const r = typeof from === 'string' ? await app('source.clone', from) : await app('source.addPath', window.balrog.pathOf(from));
+  if (r?.status !== 'ok') { toast(r?.message ?? 'Could not add that source.'); return false; }
+  toast(`The agent can now read ${r.result.name}. It cannot change or run it.`);
+  return true;
+}
+export async function pickSource(): Promise<boolean> {
+  const r = await app('source.pick');
+  if (!r) return false;
+  if (r.status !== 'ok') { toast(r.message ?? 'Could not add that folder.'); return false; }
+  toast(`The agent can now read ${r.result.name}. It cannot change or run it.`);
+  return true;
+}
+
 /** The tester vouches for these targets: they go in scope, and the project is marked as permitted. Only ever called from a tester click. */
 export async function allowTargets(rules: { host: string; port?: number }[]) {
   const scope = await act('scope.get');

@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, ipcMain, shell } from 'electron';
+import { execFile } from 'node:child_process';
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { isGithubUrl, sourceName } from '../core/source.js';
 import { BrowserLauncher, Engine, McpServer, Proxy, TESTER, TokenStore, findBrowser } from '../core/index.js';
 import { BuiltInAgent } from './agent.js';
 import { installTlsCompat } from './tlsCompat.js';
@@ -55,6 +57,30 @@ async function main() {
     'agent.stop': () => agent.stop(),
     'agent.clear': () => agent.clear(),
     showCaCert: () => shell.showItemInFolder(proxy.caCertPath()),
+    'source.pick': async () => {
+      const r = await dialog.showOpenDialog(win!, { title: 'Source code for the agent to read', properties: ['openDirectory'] });
+      if (r.canceled || !r.filePaths[0]) return null;
+      return engine.dispatch(TESTER, 'source.add', { path: r.filePaths[0] });
+    },
+    'source.addPath': (p: string) => engine.dispatch(TESTER, 'source.add', { path: fs.statSync(p).isDirectory() ? p : path.dirname(p) }),
+    /** Clones a public GitHub repository, newest commit only, into the app's own folder. Nothing in it is built or run. */
+    'source.clone': async (url: string) => {
+      const clean = String(url).trim().replace(/\/$/, '');
+      if (!isGithubUrl(clean)) return { status: 'error', message: 'Give a link of the form https://github.com/owner/repository.' };
+      const dest = path.join(dataDir, 'sources', sourceName(clean));
+      if (!fs.existsSync(path.join(dest, '.git'))) {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.rmSync(dest, { recursive: true, force: true });
+        const failed = await new Promise<string | null>((resolve) => {
+          // No submodules, no tags, no symlinks, and no prompt for credentials: a private repository fails instead of asking.
+          execFile('git', ['-c', 'core.symlinks=false', 'clone', '--depth', '1', '--no-tags', '--single-branch', '--', clean, dest],
+            { timeout: 180_000, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
+            (err, _out, stderr) => resolve(err ? ((err as NodeJS.ErrnoException).code === 'ENOENT' ? 'Git is not installed, so the repository cannot be cloned. Install Git, or download the code and add the folder.' : (stderr.trim().split('\n').pop() ?? err.message)) : null));
+        });
+        if (failed) { fs.rmSync(dest, { recursive: true, force: true }); return { status: 'error', message: failed }; }
+      }
+      return engine.dispatch(TESTER, 'source.add', { path: dest, origin: clean });
+    },
   };
   ipcMain.handle('app', async (_e, method: string, ...args: unknown[]) => {
     const fn = appApi[method];

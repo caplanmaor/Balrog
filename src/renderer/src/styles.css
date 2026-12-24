@@ -59,6 +59,8 @@ code { font-family: var(--mono); font-size: 12.5px; }
 .dot.agent { background: var(--agent); }
 .agent-mode { display: flex; align-items: center; gap: 7px; font-size: 13px; }
 .modal input { width: 100%; min-height: 38px; }
+.dropzone { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px dashed #AEB5BF; border-radius: 10px; background: var(--panel2); font-size: 13px; color: var(--muted); }
+.dropzone b { color: var(--text); }
 .segmented { display: flex; gap: 2px; padding: 3px; border-radius: 10px; background: var(--hover); }
 .segmented button { min-height: 30px; padding: 0 12px; border: 0; border-radius: 7px; font-size: 13px; font-weight: 600; background: transparent; color: #4A535E; }
 .segmented button.on { background: var(--panel); color: var(--text); box-shadow: 0 1px 3px rgba(20, 23, 26, .16); }

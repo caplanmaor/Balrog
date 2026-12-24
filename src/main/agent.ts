@@ -138,7 +138,8 @@ export class BuiltInAgent {
   private state(): string {
     const task = this.engine.task;
     const scope = this.engine.scope.include.map((r) => `${r.host}${r.port ? `:${r.port}` : ''}${r.pathPrefix ?? ''}`).join(', ');
-    return `Current mode: ${task.mode}. In scope: ${scope || 'nothing yet, so no request can be sent; ask the tester which target they may test'}.${task.limits ? ` Requests used: ${task.used.requests} of ${task.limits.maxRequests}.` : ''}`;
+    const code = this.engine.store.kvGet<{ name: string }[]>('sources', []).map((s) => s.name).join(', ');
+    return `Current mode: ${task.mode}.${code ? ` Source code you can read: ${code}.` : ''} In scope: ${scope || 'nothing yet, so no request can be sent; ask the tester which target they may test'}.${task.limits ? ` Requests used: ${task.used.requests} of ${task.limits.maxRequests}.` : ''}`;
   }
   /** The mode travels with the tester's message, so the system prompt stays byte-stable and cached. */
   private withState(text: string): string { return `${text}\n\n[${this.state()}]`; }

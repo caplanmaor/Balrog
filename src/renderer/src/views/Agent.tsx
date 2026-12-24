@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { act, allowTargets, app, isAgent, targetsIn, time, toast, useLive, type Nav } from '../api';
+import { act, addSource, allowTargets, app, isAgent, reposIn, targetsIn, time, toast, useLive, type Nav } from '../api';
 import type { ViewProps } from '../App';
 import { Author } from './shared';
 import { ResearchMap } from './Graph';
@@ -104,7 +104,8 @@ export function AgentView({ go }: ViewProps) {
     return out;
   };
   const say = (t: string) => { if (t.trim()) void app('agent.say', t.trim()); };
-  const [ask, setAsk] = useState<{ text: string; targets: ReturnType<typeof targetsIn> } | null>(null);
+  const [ask, setAsk] = useState<{ text: string; targets: ReturnType<typeof targetsIn>; repos: string[] } | null>(null);
+  const [cloning, setCloning] = useState(false);
   const send = async () => {
     const t = text.trim();
     if (!t) return;
@@ -112,9 +113,19 @@ export function AgentView({ go }: ViewProps) {
     const named = targetsIn(t);
     const inside: boolean[] = named.length ? await act('scope.check', { urls: named.map((n) => n.url) }).catch(() => []) : [];
     const outside = named.filter((_, i) => !inside[i]);
-    if (outside.length) setAsk({ text: t, targets: outside }); else say(t);
+    const have: any[] = await act('source.list').catch(() => []);
+    const repos = reposIn(t).filter((r) => !have.some((s) => s.origin === r));
+    if (outside.length || repos.length) setAsk({ text: t, targets: outside, repos }); else say(t);
   };
-  const allow = () => { if (ask) allowTargets(ask.targets.map((t) => t.rule)).then(() => { say(ask.text); setAsk(null); }).catch(() => {}); };
+  const allow = async () => {
+    if (!ask) return;
+    setCloning(true);
+    try {
+      for (const r of ask.repos) await addSource(r);
+      if (ask.targets.length) await allowTargets(ask.targets.map((t) => t.rule));
+      say(ask.text); setAsk(null);
+    } catch { /* already shown */ } finally { setCloning(false); }
+  };
   const openRef = (ref: any) => go(ref.kind === 'request' ? { tool: 'traffic', requestId: ref.id } : ref.kind === 'tab' ? { tool: 'sender', tabId: ref.id } : { tool: 'access', findingId: ref.id });
 
   const state = settings?.running ? ['working', 'Working'] : task?.takenOver ? ['waiting', 'Paused: you took over'] : waiting ? ['waiting', 'Waiting for you'] : ['', 'Idle'];
@@ -189,10 +200,13 @@ export function AgentView({ go }: ViewProps) {
         <div className="agent-foot">
           {ask && (
             <div className="ask">
-              <div className="ask-head"><b>Are you allowed to test {ask.targets.map((t) => t.label).join(' and ')}?</b></div>
-              <div className="what">It is not in scope yet. The agent sends real requests, only to targets in scope, and cannot add one itself.</div>
+              <div className="ask-head"><b>{ask.targets.length ? `Are you allowed to test ${ask.targets.map((t) => t.label).join(' and ')}?` : `Clone ${ask.repos.map((r) => r.replace('https://github.com/', '')).join(' and ')} for the agent to read?`}</b></div>
+              <div className="what">
+                {ask.targets.length > 0 && <>It is not in scope yet. The agent sends real requests, only to targets in scope, and cannot add one itself. </>}
+                {ask.repos.length > 0 && <>{ask.targets.length ? `${ask.repos.map((r) => r.replace('https://github.com/', '')).join(', ')} will be cloned too. ` : ''}The agent can read the code. It cannot change it or run it.</>}
+              </div>
               <div className="btns">
-                <button className="btn primary big" onClick={allow}>Yes, add to scope and start</button>
+                <button className="btn primary big" disabled={cloning} onClick={() => void allow()}>{cloning ? 'Cloning\u2026' : ask.targets.length ? 'Yes, add to scope and start' : 'Clone and start'}</button>
                 <button className="btn" onClick={() => { say(ask.text); setAsk(null); }}>Send without adding</button>
                 <button className="btn ghost" onClick={() => { setText(ask.text); setAsk(null); }}>Cancel</button>
               </div>

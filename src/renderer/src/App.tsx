@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { act, allowTargets, app, targetsIn, onEvent, onToast, useLive, type Nav } from './api';
+import { act, addSource, allowTargets, app, pickSource, reposIn, targetsIn, onEvent, onToast, useLive, type Nav } from './api';
 import { AgentView } from './views/Agent';
 import { TrafficView } from './views/Traffic';
 import { SenderView } from './views/Sender';
@@ -75,10 +75,27 @@ export function App() {
   const mode: string = task?.mode ?? 'auto';
   const [target, setTarget] = useState('');
   const named = targetsIn(target);
-  const begin = () => allowTargets(named.map((t) => t.rule)).then(reloadProject).catch(() => {});
+  const repos = reposIn(target);
+  const [sources] = useLive<any[]>(() => act('source.list'), ['source']);
+  const [busy, setBusy] = useState(false);
+  const begin = async () => {
+    setBusy(true);
+    try {
+      for (const r of repos) await addSource(r);
+      await allowTargets(named.map((t) => t.rule));
+      reloadProject();
+    } catch { /* already shown */ } finally { setBusy(false); }
+  };
+  // A folder dropped anywhere on the window becomes source the agent can read.
+  const drop = (e: React.DragEvent) => {
+    const files = [...e.dataTransfer.files];
+    if (!files.length) return;
+    e.preventDefault();
+    void (async () => { for (const f of files.slice(0, 5)) await addSource(f); })();
+  };
 
   return (
-    <div className="app">
+    <div className="app" onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }} onDrop={drop}>
       <header className="topbar">
         <div className="topbar-left">
           <div className="brand">
@@ -97,9 +114,9 @@ export function App() {
           </nav>
         </div>
         <div className="controls">
-          <button className="target tab" onClick={() => go({ tool: 'settings' })} title={info?.proxy.running ? `Proxy listening on 127.0.0.1:${info.proxy.port}. Click to change scope.` : 'The proxy is stopped. Click to open Settings.'}>
-            <span className={!info?.proxy.running ? 'dot' : scope?.scope.include.length ? 'dot on' : 'dot warn'} />
-            {rule ? <><b>In scope</b> <span className="mono">{rule.host}{rule.port ? `:${rule.port}` : ''}</span>{scope.scope.include.length > 1 ? ` +${scope.scope.include.length - 1}` : ''}</> : <b>No scope set</b>}
+          <button className="target tab" onClick={() => go({ tool: 'settings' })} title={info?.proxy.running ? `The agent sends requests only to these targets. Click to change them. Proxy on 127.0.0.1:${info.proxy.port}.` : 'The proxy is stopped. Click to open Settings.'}>
+            {!info?.proxy.running && <span className="dot" />}
+            {!info?.proxy.running ? <b>Proxy stopped</b> : rule ? <><span className="muted">Testing</span> <span className="mono">{rule.host}{rule.port ? `:${rule.port}` : ''}</span>{scope.scope.include.length > 1 ? ` +${scope.scope.include.length - 1}` : ''}</> : <span className="muted">{sources?.length ? 'Code only' : 'No target yet'}</span>}{sources?.length ? <span className="chip" title={`The agent can read: ${sources.map((s) => s.name).join(', ')}`}>code</span> : null}
           </button>
           <div className="tw">
             <button className="tab agent-mode" onClick={() => go({ tool: 'settings' })}><span className={!task?.takenOver && mode === 'auto' ? 'dot agent' : 'dot off'} />{task?.takenOver ? 'Agent paused' : MODE[mode][0]}</button>
@@ -122,12 +139,17 @@ export function App() {
           <div className="modal">
             <h2>What are you testing?</h2>
             <p>Balrog sends real requests to real systems. Only test targets you own or have written permission to test, and follow the rules of any bug bounty program, including its limits on automated testing.</p>
-            <label className="muted small" htmlFor="first-target">Target the agent may test (a URL or host; you can add more later)</label>
-            <input id="first-target" autoFocus value={target} placeholder="https://staging.example.com or 127.0.0.1:3000" onChange={(e) => setTarget(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && named.length) begin(); }} />
-            <p className="muted small">The agent works only inside this scope and cannot change it. Requests that have been sent cannot be undone.</p>
+            <label className="muted small" htmlFor="first-target">A URL or host to test, a GitHub link, or both</label>
+            <input id="first-target" autoFocus value={target} placeholder="https://staging.example.com   https://github.com/owner/repo" onChange={(e) => setTarget(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && (named.length || repos.length) && !busy) void begin(); }} />
+            <div className="dropzone">
+              <span>{sources?.length ? <>The agent can read <b>{sources.map((s) => s.name).join(', ')}</b>.</> : 'Have the code? Drop a folder here, or'}</span>
+              <button className="btn small" onClick={() => void pickSource()}>{sources?.length ? 'Add another folder' : 'Choose a folder'}</button>
+            </div>
             <div className="row" style={{ gap: 8 }}>
-              <button className="btn primary big" disabled={!named.length} onClick={begin}>I have permission to test {named.length ? named.map((t) => t.label).join(', ') : 'this target'}</button>
-              <button className="btn ghost" onClick={() => act('project.confirmPermission').then(reloadProject)}>Set the scope later</button>
+              <button className="btn primary big" disabled={busy || (!named.length && !repos.length && !sources?.length)} onClick={() => void begin()}>
+                {busy ? 'Cloning\u2026' : named.length ? `I have permission to test ${named.map((t) => t.label).join(', ')}` : repos.length || sources?.length ? 'Start with the code only' : 'I have permission to test this target'}
+              </button>
+              <button className="btn ghost" onClick={() => act('project.confirmPermission').then(reloadProject)}>Set this up later</button>
             </div>
           </div>
         </div>

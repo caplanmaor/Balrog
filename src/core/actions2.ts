@@ -5,11 +5,70 @@ import { looksText, parseRequest, prepareRaw, urlOf } from './httpText.js';
 import { groupResults, MARK, plan, positions } from './bulk.js';
 import { graphOf, isWithin, normalizeEndpoint, viewLeads } from './leads.js';
 import { inScope } from './scope.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { countFiles, readFile, search, sourceName, tree, type SourceRoot } from './source.js';
 
 const targetSchema = z.object({ scheme: z.enum(['http', 'https']), host: z.string().min(1), port: z.number().int().min(1).max(65535) });
 const none = z.object({});
 
 export function registerMoreActions(e: Engine) {
+  // ---------------------------------------------------------------- Source code
+  const roots = () => e.store.kvGet<SourceRoot[]>('sources', []);
+  const rootOf = (name?: string) => {
+    const all = roots();
+    if (!all.length) throw new BlockedError('No source code has been added. Only the tester can add a folder or a GitHub link.');
+    const r = name ? all.find((x) => x.name === name) : all.length === 1 ? all[0] : null;
+    if (!r) throw new Error(`Say which source: ${all.map((x) => x.name).join(', ')}`);
+    return r;
+  };
+  e.define({
+    name: 'source.add', tool: 'source', effect: 'setting', testerOnly: true,
+    schema: z.object({ path: z.string().min(1), origin: z.string().nullable().default(null) }),
+    description: 'Add a folder of source code for agents to read. Tester only. Agents can list, read and search it; they cannot change it or run anything in it.',
+    run: (e, p) => {
+      const abs = path.resolve(p.path);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw new BlockedError(`${abs} is not a folder.`);
+      const all = roots().filter((r) => path.resolve(r.path) !== abs);
+      let name = sourceName(p.origin ?? abs);
+      for (let i = 2; all.some((r) => r.name === name); i++) name = `${sourceName(p.origin ?? abs)}-${i}`;
+      e.store.kvSet('sources', [...all, { name, path: abs, origin: p.origin }]);
+      e.changed('source', 'settings');
+      return { result: { name, path: abs }, detail: `source ${name}` };
+    },
+  });
+  e.define({
+    name: 'source.remove', tool: 'source', effect: 'setting', testerOnly: true, schema: z.object({ name: z.string() }),
+    description: 'Stop agents reading a source folder. The folder itself is not touched. Tester only.',
+    run: (e, p) => { e.store.kvSet('sources', roots().filter((r) => r.name !== p.name)); e.changed('source', 'settings'); return {}; },
+  });
+  e.define({
+    name: 'source.list', tool: 'source', effect: 'read', schema: z.object({}),
+    description: 'The source code the tester added for this target, if any, with a file count for each. Check this at the start of a task: with source you can read the routes and the authorization checks instead of guessing.',
+    run: () => ({ result: roots().map((r) => ({ name: r.name, origin: r.origin, files: fs.existsSync(r.path) ? countFiles(r) : 0, missing: !fs.existsSync(r.path) })) }),
+  });
+  e.define({
+    name: 'source.tree', tool: 'source', effect: 'read',
+    schema: z.object({ source: z.string().optional(), dir: z.string().default(''), depth: z.number().int().min(1).max(6).default(2) }),
+    description: 'List files and folders in the source code, a few levels at a time. Dependency and build folders are skipped.',
+    run: (_e, p) => ({ result: tree(rootOf(p.source), p.dir, p.depth) }),
+  });
+  e.define({
+    name: 'source.read', tool: 'source', effect: 'read',
+    schema: z.object({ source: z.string().optional(), file: z.string().min(1), from: z.number().int().min(1).default(1), lines: z.number().int().min(1).max(800).default(300) }),
+    description: 'Read a source file, with line numbers. Files that hold secrets (.env, keys, credentials) are not shown. What the code says is a lead, not a result: test it against the running target before you claim anything.',
+    run: (_e, p) => ({ result: readFile(rootOf(p.source), p.file, p.from, p.lines) }),
+  });
+  e.define({
+    name: 'source.search', tool: 'source', effect: 'read',
+    schema: z.object({
+      source: z.string().optional(), query: z.string().min(1).max(300), regex: z.boolean().default(false),
+      dir: z.string().optional(), ext: z.string().optional().describe('Only these file types, such as "js,ts".'), max: z.number().int().min(1).max(300).default(80),
+    }),
+    description: 'Search the source code for text or a regular expression, ignoring case. Returns file:line: text. Good first searches: route definitions (app.get, router., @app.route, @GetMapping), and how the code checks who owns an object.',
+    run: (_e, p) => ({ result: search(rootOf(p.source), p.query, p) }),
+  });
+
   // ---------------------------------------------------------------- Bulk Sender
   const attackView = (a: BulkAttack) => ({ ...a, positions: positions(a.raw).map((p) => p.value) });
   e.define({

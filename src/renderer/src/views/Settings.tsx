@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { act, app, toast, useLive } from '../api';
+import { act, addSource, app, pickSource, toast, useLive } from '../api';
 import type { ViewProps } from '../App';
 import { Pane } from './shared';
 
@@ -15,6 +15,8 @@ const showRules = (rules: any[]) => rules.map((r) => `${r.scheme ? r.scheme + ':
 
 export function SettingsView(_p: ViewProps) {
   const [scope] = useLive<any>(() => act('scope.get'), ['scope']);
+  const [sources] = useLive<any[]>(() => act('source.list'), ['source']);
+  const [repo, setRepo] = useState(''); const [cloning, setCloning] = useState(false);
   const [task] = useLive<any>(() => act('task.get'), ['task']);
   const [info] = useLive<any>(() => app('info'), ['proxy']);
   const [project] = useLive<any>(() => act('project.info'), ['settings']);
@@ -48,6 +50,21 @@ export function SettingsView(_p: ViewProps) {
           <textarea className="mono" rows={3} value={sens} placeholder="/logout&#10;/delete" onChange={(e) => setSens(e.target.value)} />
         </label>
         <button className="btn" onClick={() => act('scope.setSensitive', { patterns: lines(sens) }).then(ok('Saved')).catch(() => {})}>Save sensitive endpoints</button>
+      </Pane>
+
+      <Pane title="Source code">
+        <p className="muted small">Code the agent may read while it tests: it can list, read and search these folders, but not change them or run anything in them. Files that hold secrets, such as .env and keys, are never shown to it. You can also drop a folder anywhere on the window.</p>
+        {sources?.map((s) => (
+          <div key={s.name} className="row" style={{ alignItems: 'center' }}>
+            <b>{s.name}</b><span className="muted small grow">{s.missing ? 'folder not found' : `${s.files} file${s.files === 1 ? '' : 's'}`}{s.origin ? ` \u00b7 ${s.origin}` : ''}</span>
+            <button className="btn ghost small" onClick={() => act('source.remove', { name: s.name }).catch(() => {})}>Remove</button>
+          </div>
+        ))}
+        <div className="row">
+          <button className="btn" onClick={() => void pickSource()}>Add a folder</button>
+          <input className="grow" value={repo} placeholder="https://github.com/owner/repository" onChange={(e) => setRepo(e.target.value)} />
+          <button className="btn" disabled={!repo.trim() || cloning} onClick={() => { setCloning(true); void addSource(repo.trim()).then((ok) => { if (ok) setRepo(''); }).finally(() => setCloning(false)); }}>{cloning ? 'Cloning\u2026' : 'Clone'}</button>
+        </div>
       </Pane>
 
       <Pane title="Task limits">

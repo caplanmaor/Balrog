@@ -27,5 +27,5 @@ export function Pane({ title, actions, children, className }: { title: ReactNode
   );
 }
 
-const VERDICT: Record<string, string> = { confirmed: 'Confirmed', needs_review: 'Needs review', enforced: 'Enforced', public: 'Public', skipped: 'Skipped' };
+const VERDICT: Record<string, string> = { confirmed: 'Confirmed', needs_review: 'Needs review', inconclusive: 'Inconclusive', enforced: 'Enforced', public: 'Public', skipped: 'Skipped' };
 export const Verdict = ({ v }: { v: string }) => <span className={`verdict ${v}`}>{VERDICT[v] ?? v}</span>;

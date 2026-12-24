@@ -8,7 +8,7 @@ export interface ChatItem {
   ts: number;
   role: 'tester' | 'agent' | 'action' | 'note';
   text: string;
-  action?: { name: string; status: string; reason: string | null; tool: string; ref?: { kind: 'request' | 'tab' | 'finding' | 'approval'; id: number } };
+  action?: { name: string; status: string; reason: string | null; tool: string; leadId?: number; ref?: { kind: 'request' | 'tab' | 'finding' | 'approval'; id: number } };
 }
 
 const AGENT_NAME = 'built-in';
@@ -95,7 +95,7 @@ export class BuiltInAgent {
         this.push({ role: 'note', text: `Stopped: the model spend limit of $${task.limits.maxSpendUsd} is used up.` });
         return;
       }
-      const system = `${INSTRUCTIONS}\n\nCurrent mode: ${task.mode}.${task.limits ? ` Requests used: ${task.used.requests} of ${task.limits.maxRequests}.` : ''}\nWhen you mention a request, tab or finding, give its id like "request 12", "tab 3" or "finding 2" so the tester can open it. Be brief.`;
+      const system = `${INSTRUCTIONS}\n\nCurrent mode: ${task.mode}.${task.limits ? ` Requests used: ${task.used.requests} of ${task.limits.maxRequests}.` : ''}\nWhen you mention a request, tab, finding or lead, give its id like "request 12", "tab 3", "finding 2" or "lead 5" so the tester can open it. Be brief.`;
       const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST', signal,
         headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', 'x-title': 'Balrog' },
@@ -121,7 +121,7 @@ export class BuiltInAgent {
         if (def && def.effect !== 'read') {
           this.push({
             role: 'action', text: out.status === 'ok' ? '' : out.message ?? '',
-            action: { name: def.name, status: out.status, reason: typeof args.reason === 'string' ? args.reason : null, tool: def.tool, ref: refOf(def.name, out) },
+            action: { name: def.name, status: out.status, reason: typeof args.reason === 'string' ? args.reason : null, tool: def.tool, ref: refOf(def.name, out), leadId: leadOf(def.name, args, out) },
           });
         }
         const text = JSON.stringify(out);
@@ -140,6 +140,12 @@ export class BuiltInAgent {
     while (start < this.api.length && this.api[start].role !== 'user') start++;
     return this.api.slice(start);
   }
+}
+
+function leadOf(action: string, args: Record<string, unknown>, out: { result?: any }): number | undefined {
+  if (action === 'leads.add' && typeof out.result?.id === 'number') return out.result.id;
+  if (action.startsWith('leads.') && typeof args.id === 'number') return args.id;
+  return typeof args.leadId === 'number' ? args.leadId : undefined;
 }
 
 function refOf(action: string, out: { status: string; result?: any; approvalId?: number }): NonNullable<ChatItem['action']>['ref'] {

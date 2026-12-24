@@ -72,6 +72,50 @@ export interface SenderTab {
 
 export type Source = 'proxy' | 'sender' | 'access' | 'bulk';
 
+export interface Lead {
+  id: number;
+  parentId: number | null;
+  /** area: a part of the target or stack. lead: one idea to test. group: a named bundle of leads. */
+  kind: 'area' | 'lead' | 'group';
+  title: string;
+  note: string;
+  author: string;
+  /** Set when someone stopped working on it. The reason is kept so a dead end explains itself. */
+  stopReason: string | null;
+  /** True once the tester placed or renamed it by hand; agents then leave its position alone. */
+  placedByTester: boolean;
+  pos: number;
+  ts: number;
+}
+
+export type AttackType = 'sniper' | 'battering-ram' | 'pitchfork' | 'cluster-bomb';
+export interface BulkAttack {
+  id: number;
+  title: string;
+  target: Target;
+  /** Request text with payload positions marked like §value§. */
+  raw: string;
+  type: AttackType;
+  payloadSets: string[][];
+  ratePerSec: number;
+  /** Regular expressions counted in each response. */
+  match: string[];
+  author: string;
+  status: 'draft' | 'running' | 'done' | 'stopped';
+  total: number;
+  done: number;
+}
+export interface BulkResult {
+  idx: number;
+  payloads: string[];
+  requestId: number | null;
+  status: number | null;
+  length: number | null;
+  ms: number | null;
+  matches: number[];
+  error: string | null;
+}
+
 export interface RequestSummary {
   id: number;
   ts: number;
@@ -115,6 +159,7 @@ export interface LogEntry {
   approvalId: number | null;
   undoable: boolean;
   undone: boolean;
+  leadId: number | null;
 }
 
 export interface Approval {
@@ -141,6 +186,7 @@ export interface Finding {
   requestIds: number[];
   /** The agent's view, kept apart from the proof. */
   agentOpinion: string | null;
+  leadId: number | null;
 }
 
 export interface ActionResult<T = unknown> {

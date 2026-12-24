@@ -1,0 +1,192 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { Engine, TESTER, callTool, listTools, type Actor } from '../src/core/index.js';
+import { plan, positions } from '../src/core/bulk.js';
+import { judge } from '../src/core/accessTester.js';
+
+const AGENT: Actor = { kind: 'agent', name: 'bot' };
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'balrog-bulk-'));
+let engine: Engine;
+let port = 0;
+let hits: string[] = [];
+const server = http.createServer((req, res) => {
+  hits.push(`${req.method} ${req.url}`);
+  const url = new URL(req.url!, 'http://x');
+  const pin = url.searchParams.get('pin');
+  res.writeHead(pin === '0042' ? 200 : 403, { 'content-type': 'text/plain' });
+  res.end(pin === '0042' ? 'welcome back, admin' : 'wrong pin');
+});
+const T = () => ({ scheme: 'http' as const, host: '127.0.0.1', port });
+const raw = (target: string) => `GET ${target} HTTP/1.1\nHost: 127.0.0.1:${port}\nConnection: close\n\n`;
+
+beforeAll(async () => {
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  port = (server.address() as { port: number }).port;
+  engine = new Engine(path.join(tmp, 'b.db'));
+});
+afterAll(async () => { engine.close(); server.closeAllConnections(); await new Promise((r) => server.close(r)); });
+
+describe('attack planning', () => {
+  const t = 'GET /?a=\u00a71\u00a7&b=\u00a72\u00a7 HTTP/1.1\n\n';
+  const urls = (type: any, sets: string[][]) => plan(t, type, sets).map((p) => p.raw.split(' ')[1]);
+  it('finds positions and strips the marks', () => {
+    expect(positions(t).map((p) => p.value)).toEqual(['1', '2']);
+  });
+  it('sniper: one position at a time, the others keep their value', () => {
+    expect(urls('sniper', [['x', 'y']])).toEqual(['/?a=x&b=2', '/?a=y&b=2', '/?a=1&b=x', '/?a=1&b=y']);
+  });
+  it('battering ram: the same payload everywhere', () => {
+    expect(urls('battering-ram', [['x', 'y']])).toEqual(['/?a=x&b=x', '/?a=y&b=y']);
+  });
+  it('pitchfork: lists walked in step, stopping at the shortest', () => {
+    expect(urls('pitchfork', [['x', 'y', 'z'], ['7', '8']])).toEqual(['/?a=x&b=7', '/?a=y&b=8']);
+  });
+  it('cluster bomb: every combination', () => {
+    expect(urls('cluster-bomb', [['x', 'y'], ['7', '8']])).toEqual(['/?a=x&b=7', '/?a=x&b=8', '/?a=y&b=7', '/?a=y&b=8']);
+  });
+  it('refuses a plan with no positions, no payloads, or too few lists', () => {
+    expect(() => plan('GET / HTTP/1.1\n\n', 'sniper', [['x']])).toThrow(/position/);
+    expect(() => plan(t, 'sniper', [[]])).toThrow(/payload/);
+    expect(() => plan(t, 'cluster-bomb', [['x']])).toThrow(/one payload list per position/);
+  });
+});
+
+describe('Bulk Sender', () => {
+  let id = 0;
+  const pins = ['0001', '0042', '1234', '9999'];
+  it('the tester runs an attack and the odd response stands out first', async () => {
+    const saved = await engine.dispatch(TESTER, 'bulk.save', { title: 'PIN', target: T(), raw: raw('/login?pin=\u00a70000\u00a7'), payloadSets: [pins], ratePerSec: 200, match: ['welcome'] });
+    id = (saved.result as any).id;
+    expect((saved.result as any).positions).toEqual(['0000']);
+    expect(((await engine.dispatch(TESTER, 'bulk.preview', { id })).result as any).total).toBe(4);
+    const run = await engine.dispatch(TESTER, 'bulk.run', { id });
+    expect(run.status).toBe('ok');
+    const { rows, groups } = (await engine.dispatch(TESTER, 'bulk.results', { id })).result as any;
+    expect(rows.map((r: any) => r.status)).toEqual([403, 200, 403, 403]);
+    expect(rows[1]).toMatchObject({ payloads: ['0042'], matches: [1] });
+    expect(groups[0]).toMatchObject({ status: 200, count: 1, examples: ['0042'] });
+    expect(((await engine.dispatch(TESTER, 'bulk.list')).result as any[])[0]).toMatchObject({ status: 'done', total: 4, done: 4 });
+    expect(((await engine.dispatch(TESTER, 'traffic.list', { source: 'bulk' })).result as any[]).length).toBe(4);
+  });
+  it('an agent in Assist may draft an attack but not run it', async () => {
+    const draft = await engine.dispatch(AGENT, 'bulk.save', { title: 'agent try', target: T(), raw: raw('/login?pin=\u00a7x\u00a7'), payloadSets: [['1', '2']] }, { reason: 'try two pins' });
+    expect(draft.status).toBe('ok');
+    const run = await engine.dispatch(AGENT, 'bulk.run', { id: (draft.result as any).id }, { reason: 'go' });
+    expect(run.status).toBe('blocked');
+    expect((await engine.dispatch(AGENT, 'bulk.save', { id, payloadSets: [['x']] }, { reason: 'edit the tester attack' })).status).toBe('blocked');
+  });
+  it('in Auto, the whole attack is checked against the request limit before the first byte', async () => {
+    await engine.dispatch(TESTER, 'scope.set', { include: [{ host: '127.0.0.1', port }] });
+    await engine.dispatch(TESTER, 'task.setLimits', { maxRequests: 3, maxRatePerSec: 100, maxSpendUsd: 0 });
+    await engine.dispatch(TESTER, 'task.setMode', { mode: 'auto' });
+    const draft = await engine.dispatch(AGENT, 'bulk.save', { target: T(), raw: raw('/login?pin=\u00a7x\u00a7'), payloadSets: [pins] }, { reason: 'four pins' });
+    hits = [];
+    const run = await engine.dispatch(AGENT, 'bulk.run', { id: (draft.result as any).id }, { reason: 'go' });
+    expect(run.status).toBe('blocked');
+    expect(run.message).toMatch(/needs 4/);
+    expect(hits).toEqual([]);
+  });
+  it('take over stops an agent attack mid-run and no further request goes out', async () => {
+    await engine.dispatch(TESTER, 'task.setLimits', { maxRequests: 500, maxRatePerSec: 100, maxSpendUsd: 0, resetUsage: true });
+    const many = Array.from({ length: 60 }, (_, i) => String(i).padStart(4, '0'));
+    const draft = await engine.dispatch(AGENT, 'bulk.save', { target: T(), raw: raw('/login?pin=\u00a7x\u00a7'), payloadSets: [many], ratePerSec: 40 }, { reason: 'sixty pins' });
+    const attackId = (draft.result as any).id;
+    hits = [];
+    const running = engine.dispatch(AGENT, 'bulk.run', { id: attackId }, { reason: 'go' });
+    await new Promise((r) => setTimeout(r, 250));
+    await engine.dispatch(TESTER, 'task.takeOver');
+    const out = await running;
+    const sentAtStop = hits.length;
+    expect((out.result as any).stopped).toMatch(/taken over/);
+    expect(sentAtStop).toBeGreaterThan(0);
+    expect(sentAtStop).toBeLessThan(60);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(hits.length).toBe(sentAtStop);
+    expect(((await engine.dispatch(TESTER, 'bulk.list')).result as any[]).find((a) => a.id === attackId).status).toBe('stopped');
+    await engine.dispatch(TESTER, 'task.handBack', {});
+  });
+});
+
+describe('research graph', () => {
+  let area = 0, lead = 0;
+  const view = async (id: number) => ((await engine.dispatch(TESTER, 'leads.list')).result as any).leads.find((l: any) => l.id === id);
+  it('a lead is an idea until something actually runs for it', async () => {
+    area = ((await engine.dispatch(AGENT, 'leads.add', { title: 'Login', kind: 'area' }, { reason: 'map the target' })).result as any).id;
+    lead = ((await engine.dispatch(AGENT, 'leads.add', { title: 'PIN can be guessed', parentId: area }, { reason: 'no lockout seen' })).result as any).id;
+    expect((await view(lead)).status).toBe('idea');
+    // Saying it was tested changes nothing: only the log does.
+    await engine.dispatch(AGENT, 'leads.update', { id: lead, note: 'Tested thoroughly, it is vulnerable.' }, { reason: 'note' });
+    expect((await view(lead))).toMatchObject({ status: 'idea', requests: 0 });
+  });
+  it('drafting makes it prepared; sending makes it active, then tested', async () => {
+    const tab = await engine.dispatch(AGENT, 'sender.createTab', { target: T(), raw: raw('/login?pin=0001') }, { reason: 'one guess', leadId: lead });
+    const { viewLeads } = await import('../src/core/leads.js');
+    const later = () => viewLeads(engine.store, Date.now() + 10 * 60_000).find((l) => l.id === lead)!;
+    expect(await view(lead)).toMatchObject({ status: 'active', requests: 0 });
+    expect(later().status).toBe('prepared');
+    await engine.dispatch(AGENT, 'sender.send', { tabId: (tab.result as any).id }, { reason: 'send the guess', leadId: lead });
+    expect(await view(lead)).toMatchObject({ status: 'active', requests: 1 });
+    const detail = (await engine.dispatch(TESTER, 'leads.detail', { id: lead })).result as any;
+    expect(detail.requests.length).toBe(1);
+    expect(detail.attempts.map((a: any) => a.action)).toContain('sender.send');
+    expect(later().status).toBe('tested');
+  });
+  it('stopping keeps the lead and its reason; untested stops are "dropped", not dead ends', async () => {
+    const untested = ((await engine.dispatch(AGENT, 'leads.add', { title: 'Timing attack', parentId: area }, { reason: 'idea' })).result as any).id;
+    await engine.dispatch(AGENT, 'leads.stop', { id: untested, why: 'out of budget' }, { reason: 'stop' });
+    expect(await view(untested)).toMatchObject({ status: 'dropped', stopReason: 'out of budget' });
+    await engine.dispatch(AGENT, 'leads.stop', { id: lead, why: 'lockout after 5 tries' }, { reason: 'stop' });
+    expect((await view(lead)).status).toBe('dead_end');
+    await engine.dispatch(TESTER, 'leads.reopen', { id: lead });
+  });
+  it('agents leave alone what the tester placed by hand', async () => {
+    await engine.dispatch(TESTER, 'leads.update', { id: lead, title: 'PIN brute force' });
+    const rename = await engine.dispatch(AGENT, 'leads.update', { id: lead, title: 'something else' }, { reason: 'tidy' });
+    expect(rename.status).toBe('blocked');
+    expect((await engine.dispatch(AGENT, 'leads.update', { id: lead, note: 'still allowed' }, { reason: 'note' })).status).toBe('ok');
+    expect((await engine.dispatch(AGENT, 'leads.remove', { id: lead }, { reason: 'x' })).status).toBe('blocked');
+    expect((await engine.dispatch(TESTER, 'leads.update', { id: area, parentId: lead })).status).toBe('error');
+  });
+  it('a finding lights its lead; MCP tools carry leadId', async () => {
+    const findingId = engine.store.addFinding({ author: 'tester', kind: 'idor', title: 't', status: 'confirmed', proof: 'p', evidence: {}, requestIds: [], leadId: null });
+    await engine.dispatch(TESTER, 'leads.attachFinding', { findingId, leadId: lead });
+    expect((await view(lead)).status).toBe('confirmed');
+    const send = listTools(engine).find((t) => t.name === 'sender_send')!;
+    expect(Object.keys(send.inputSchema.properties)).toContain('leadId');
+    const added = await callTool(engine, 'bot', 'leads_add', { title: 'via mcp', parentId: area, reason: 'r' });
+    expect(added.status).toBe('ok');
+    // The same call an outside agent makes: the action's own field must not collide with the per-action reason.
+    const stop = await callTool(engine, 'bot', 'leads_stop', { id: (added.result as any).id, why: 'nothing there', reason: 'giving up' });
+    expect(stop.status).toBe('ok');
+    expect((await view((added.result as any).id)).stopReason).toBe('nothing there');
+    // `leadId` as a real filter reaches the action instead of being swallowed as a label.
+    const filtered = await callTool(engine, 'bot', 'traffic_list', { leadId: lead });
+    expect((filtered.result as any[]).length).toBe(1);
+    const attach = await callTool(engine, 'bot', 'leads_attachFinding', { findingId, leadId: (added.result as any).id, reason: 'r' });
+    expect(attach.status).toBe('ok');
+  });
+});
+
+describe('action definitions', () => {
+  it('no action uses a parameter name the agent interface reserves', () => {
+    for (const def of engine.actions.values()) {
+      const keys = Object.keys((def.schema as any).shape ?? {});
+      expect(keys, def.name).not.toContain('reason');
+      expect(keys, def.name).not.toContain('approvalId');
+    }
+  });
+});
+
+describe('Access Tester verdicts', () => {
+  const r = (status: number, body: string) => ({ status, headers: [] as [string, string][], body: Buffer.from(body) });
+  it('similar but not identical pages with no owner data are inconclusive, not a finding', () => {
+    const page = (name: string) => `<html><body><h1>Hello ${name}</h1><ul><li>orders</li><li>invoices</li><li>settings</li><li>help</li><li>sign out</li><li>catalog</li><li>basket</li><li>wishlist</li><li>returns</li><li>contact</li><li>terms</li><li>privacy</li></ul></body></html>`;
+    expect(judge(r(200, page('alice')), r(200, page('bob')), r(401, ''), ['alice@shop.test']).verdict).toBe('inconclusive');
+    // Identical responses still deserve a look, and so does anything when no markers were given.
+    expect(judge(r(200, page('alice')), r(200, page('alice')), r(401, ''), ['alice@shop.test']).verdict).toBe('needs_review');
+    expect(judge(r(200, page('alice')), r(200, page('bob')), r(401, ''), []).verdict).toBe('needs_review');
+  });
+});

@@ -62,6 +62,7 @@ export function TrafficView({ nav, go }: ViewProps) {
               <span className="mono grow ellipsis">{detail.method} {detail.url}</span>
               {detail.reason && <span className="muted small">Reason: {detail.reason}</span>}
               <button className="btn small" onClick={toSender}>Open in Request Sender</button>
+              <button className="btn small" onClick={() => act('bulk.save', { fromRequestId: selected, title: `${detail.method} ${detail.path.split('?')[0].slice(0, 30)}` }).then((a) => go({ tool: 'bulk', tabId: a.id })).catch(() => {})}>Open in Bulk Sender</button>
               <button className="btn small ghost" onClick={() => setSelected(null)}>Close</button>
             </div>
             <div className="split grow">

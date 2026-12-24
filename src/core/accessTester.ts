@@ -57,7 +57,7 @@ export function findObjectIds(rec: Pick<RequestRecord, 'path' | 'reqBody' | 'req
 }
 const decodeURIComponentSafe = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
 
-export type Verdict = 'confirmed' | 'needs_review' | 'enforced' | 'public' | 'skipped';
+export type Verdict = 'confirmed' | 'needs_review' | 'inconclusive' | 'enforced' | 'public' | 'skipped';
 export interface Judgement { verdict: Verdict; reasons: string[]; markersFound: string[]; similarity: number }
 
 const tokens = (b: Buffer) => new Set(b.subarray(0, 200_000).toString('utf8').split(/[^A-Za-z0-9@.]+/).filter(Boolean));
@@ -100,6 +100,11 @@ export function judge(asOwner: Resp, asOther: Resp, signedOut: Resp, ownerMarker
   }
   if (ok(signedOut) && similarity(asOwner.body, signedOut.body) >= 0.95) {
     return { ...base, verdict: 'public', reasons: ['A signed-out request gets the same response, and none of the owner markers appear in it.'] };
+  }
+  if (sim >= 0.9 && sim < 1 && ownerMarkers.length && !usable.length) {
+    // The pages look alike but differ, and the owner's own copy holds nothing known to be theirs: most often a shared
+    // layout with each user's own content. Reported in the results, but not raised as a finding.
+    return { ...base, verdict: 'inconclusive', reasons: [`The responses are ${Math.round(sim * 100)}% similar but not identical, and the owner's own response contains none of the owner markers, so nothing here is known to be theirs.`] };
   }
   if (sim >= 0.9 && asOwner.body.length >= 20) {
     const why = ownerMarkers.length

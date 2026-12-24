@@ -5,6 +5,8 @@ Every control the agent uses is also a manual control, and the app is fully usab
 
 ![A confirmed access control finding with all three request and response pairs](docs/finding.png)
 
+![The Agent tab: chat on the left, the research graph on the right](docs/research-graph.png)
+
 ## Run it
 
 Needs Node 22.12 or later, and Chrome, Edge or Chromium for the test browser.
@@ -34,10 +36,12 @@ TypeScript throughout: Electron shell, React interface, Node core.
 | Path | What it holds |
 | --- | --- |
 | `src/core/engine.ts` | The action layer. The interface, the built-in agent and outside agents all call `dispatch`. Mode, take over, scope, approval, limits and pins are enforced here, in code, outside any model. |
-| `src/core/actions.ts` | Every action: Traffic, Site Map, Request Sender, Access Tester, Decoder, Compare, history and undo. |
+| `src/core/actions.ts`, `actions2.ts` | Every action: Traffic, Site Map, Request Sender, Bulk Sender, Access Tester, leads, Decoder, Compare, history and undo. |
 | `src/core/proxy.ts` | Intercepting proxy on [mockttp](https://github.com/httptoolkit/mockttp): HTTPS, HTTP/2, WebSockets, match and replace, intercept. |
 | `src/core/rawSender.ts` | A separate HTTP/1 path that writes exactly the bytes typed. |
 | `src/core/accessTester.ts` | Three-way replay and the fixed comparison rules. |
+| `src/core/bulk.ts` | Bulk Sender planning for the four attack types, and grouping of look-alike responses. |
+| `src/core/leads.ts` | Lead status for the research graph, derived from what the log shows ran. |
 | `src/core/redact.ts` | Swaps cookies, tokens and authorization values for placeholders before text reaches a model, and restores them on send. |
 | `src/core/mcp.ts` | MCP server for outside agents: loopback only, one revocable token per client. |
 | `src/core/store.ts` | One SQLite file per project, full-text search, bodies stored once by hash. |
@@ -51,12 +55,14 @@ TypeScript throughout: Electron shell, React interface, Node core.
 - Request Sender with tabs, raw bytes, and field-level pins: a tester edit to a tab an agent worked on pins that field, and the agent has to work around it.
 - Access Tester: two profiles to a proven IDOR. A finding is confirmed only when the other user's response contains the owner's data.
 - Manual, Assist and Auto modes, take over (F9) and hand back, approvals for requests that may change data, request and rate limits, action log with undo for settings and tab edits.
+- Bulk Sender: marked positions, sniper, battering ram, pitchfork and cluster bomb, payload lists, rate, match rules, and results grouped with the rarest response first. An agent's attack is checked against scope and the request limit before the first byte, and take over stops it mid-run.
+- Research graph on the Agent tab: areas and leads, lit paths for confirmed findings, dimmed dead ends that keep their reason, and no node with more than five branches. A lead counts as tested only if requests were sent for it.
 - Decoder (with nested-encoding detection), Compare, Site Map.
 - MCP server and a built-in agent, both calling the same actions.
 
 ## Not built yet
 
-Research graph, Bulk Sender, Callbacks, Nuclei scanning, Sequencer, plugins, the Research tab, agent control of the browser (clicking and typing through the DevTools protocol), test recipes other than IDOR, multiple projects, packaged installers, and the offer to download Chromium when no browser is installed.
+Callbacks, Nuclei scanning, Sequencer, plugins, the Research tab, agent control of the browser (clicking and typing through the DevTools protocol), test recipes other than IDOR, pins in Bulk Sender, AI-named groups in the graph (the app groups by status for now), multiple projects, packaged installers, and the offer to download Chromium when no browser is installed.
 
 ## Known limits
 

@@ -103,7 +103,7 @@ label.check { flex-direction: row; align-items: center; gap: 5px; white-space: n
 .verdict.confirmed { background: var(--err); color: #240404; }
 .verdict.needs_review { background: #3a2a10; color: var(--warn); border: 1px dashed var(--warn); }
 .verdict.enforced { background: #173224; color: var(--ok); }
-.verdict.public, .verdict.skipped { background: var(--panel2); color: var(--muted); }
+.verdict.public, .verdict.skipped, .verdict.inconclusive { background: var(--panel2); color: var(--muted); }
 .outcome { color: var(--warn); }
 .outcome-chip.ok { color: var(--ok); } .outcome-chip.blocked, .outcome-chip.error { color: var(--err); } .outcome-chip.needs_approval { color: var(--warn); }
 
@@ -148,3 +148,55 @@ label.check { flex-direction: row; align-items: center; gap: 5px; white-space: n
 .modal { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 22px; max-width: 480px; display: flex; flex-direction: column; gap: 12px; }
 
 @media (max-width: 1100px) { .side { width: 300px; } .steps { flex-direction: column; } }
+
+/* Agent tab: chat and research graph side by side */
+.agent-split { display: flex; min-height: 0; min-width: 0; }
+.agent-split .agent-side { flex: 1; }
+.agent-split.fill-chat .agent-side, .agent-split.fill-chat .divider-x, .agent-split.fill-side .agent-chat, .agent-split.fill-side .divider-x { display: none; }
+.agent-split.fill-chat .agent-chat { flex: 1; }
+.divider-x { width: 8px; cursor: col-resize; flex: none; position: relative; }
+.divider-x::after { content: ''; position: absolute; left: 3px; top: 40%; bottom: 40%; width: 2px; background: var(--line); border-radius: 1px; }
+.divider-x:hover::after { background: var(--ember); }
+.pane-head .segmented { text-transform: none; letter-spacing: 0; font-weight: 400; font-size: 12px; }
+.approval { display: flex; gap: 8px; align-items: center; padding: 8px 10px; border-top: 1px solid var(--line); background: #2a2110; flex: none; }
+.msg.action.focus { background: #2c2140; }
+@media (max-width: 900px) { .agent-split { flex-direction: column; } .agent-split .agent-chat { flex: 1 1 50% !important; } .divider-x { display: none; } }
+
+.graph { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.graph-canvas { flex: 1; overflow: auto; position: relative; min-height: 0; }
+.graph svg { display: block; }
+.edge { fill: none; stroke: var(--line); stroke-width: 1.5; }
+.edge.lit { stroke: var(--ember); stroke-width: 2.5; }
+.edge.link { stroke: var(--agent); stroke-dasharray: 4 4; }
+.node { cursor: pointer; }
+.node rect { fill: var(--panel2); stroke: var(--line); stroke-width: 1.2; }
+.node:hover rect { stroke: var(--muted); }
+.node .title { fill: var(--text); font-size: 12px; font-weight: 600; }
+.node .sub { fill: var(--muted); font-size: 10.5px; }
+.node.area rect { fill: #2a2420; }
+.node.synthetic rect, .node.group rect { stroke-dasharray: 5 3; fill: var(--panel); }
+.node.lit rect { stroke: var(--ember); stroke-width: 2; filter: drop-shadow(0 0 5px #ff6a2b88); }
+.node.confirmed.lead rect { fill: #4a1d0c; }
+.node.confirmed .sub { fill: #ffb08a; }
+.node.needs_review rect { stroke: var(--warn); stroke-dasharray: 4 3; }
+.node.needs_review .sub { fill: var(--warn); }
+.node.active rect { stroke: var(--agent); stroke-width: 2; animation: pulse 1.6s ease-in-out infinite; }
+.node.dead_end, .node.dropped { opacity: 0.45; }
+.node.focus rect { stroke: #fff; stroke-width: 2; }
+.node .toggle circle { fill: var(--bg); stroke: var(--line); }
+.node .toggle text { fill: var(--muted); font-size: 12px; }
+@keyframes pulse { 50% { stroke-opacity: 0.35; } }
+.lead-panel { position: absolute; top: 8px; right: 8px; bottom: 8px; width: min(430px, 82%); background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: -8px 0 30px #000a; padding: 10px; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+.lead-panel h4 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); margin-top: 6px; }
+.lead-panel .card { margin: 0; }
+.lead-panel .note { white-space: pre-wrap; }
+.lead-status { font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 4px; background: var(--panel2); color: var(--muted); }
+.lead-status.confirmed { background: var(--err); color: #240404; }
+.lead-status.needs_review { color: var(--warn); border: 1px dashed var(--warn); }
+.lead-status.active { color: var(--agent); }
+
+/* Bulk Sender */
+.bulk-config { flex: 0 0 44%; min-width: 0; }
+.bulk-config .payloads { flex: none; }
+.grid tr.odd-one { background: #3a2417; }

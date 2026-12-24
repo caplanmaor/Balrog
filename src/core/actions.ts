@@ -153,7 +153,7 @@ export function registerActions(e: Engine) {
     schema: z.object({
       search: z.string().optional(), host: z.string().optional(), method: z.string().optional(), status: z.number().int().optional(),
       author: z.string().optional().describe('"tester", "agent" for any agent, or "agent:<name>"'),
-      source: z.enum(['proxy', 'sender', 'access', 'bulk']).optional(), identity: z.string().optional(),
+      source: z.enum(['proxy', 'sender', 'access', 'bulk']).optional(), identity: z.string().optional(), leadId: z.number().int().optional(),
       limit: z.number().int().min(1).max(2000).default(200), beforeId: z.number().int().optional(),
       inScope: z.boolean().optional().describe('Only requests to in-scope URLs'),
     }),
@@ -285,11 +285,11 @@ export function registerActions(e: Engine) {
       const req = parseRequest(tab.raw);
       return [{ url: urlOf(tab.target, req.target), method: req.method }];
     },
-    run: async (e, p, actor, reason) => {
+    run: async (e, p, actor, reason, ctx) => {
       const tab = e.store.getTab(p.tabId);
       if (!tab) throw new Error(`No tab ${p.tabId}`);
       const bytes = prepareRaw(tab.raw, p);
-      const { id, response } = await e.send(actor, { target: tab.target, bytes, source: 'sender', reason, timeoutMs: p.timeoutMs });
+      const { id, response } = await e.send(actor, { target: tab.target, bytes, source: 'sender', reason, timeoutMs: p.timeoutMs, leadId: ctx.leadId });
       const fresh = e.store.getTab(p.tabId);
       if (fresh) { fresh.lastRequestId = id; e.store.saveTab(fresh); }
       return { result: viewRequest(e.store.getRequest(id)!, 100_000), detail: `request ${id}: ${response.status ?? response.error}` };
@@ -427,7 +427,7 @@ export function registerActions(e: Engine) {
     name: 'access.run', tool: 'access', effect: 'network', schema: runSchema,
     description: 'Replay each request three ways: as the owner, as the other user and signed out. Fixed rules compare the responses. A finding is confirmed only when the other user receives data holding one of the owner\'s markers. Read requests only, unless includeUnsafe is set.',
     targets: (e, p) => replayable(e, p).flatMap((r) => { const t = { url: urlOfRecord(r), method: r.method }; return [t, t, t]; }),
-    run: async (e, p, actor, reason) => {
+    run: async (e, p, actor, reason, ctx) => {
       const ids = e.identities;
       const owner = ids[p.owner], other = ids[p.other];
       if (!owner) throw new Error(`No test user "${p.owner}"`);
@@ -445,7 +445,7 @@ export function registerActions(e: Engine) {
         }
         const ownerAuth = owner.auth[rec.host] ?? authHeadersOf(rec.reqHeaders);
         const go = (auth: Record<string, string> | null, identity: string) =>
-          e.send(actor, { target, bytes: buildReplay(rec, auth), source: 'access', reason: reason ?? 'Access Tester replay', identity });
+          e.send(actor, { target, bytes: buildReplay(rec, auth), source: 'access', reason: reason ?? 'Access Tester replay', identity, leadId: ctx.leadId });
         const a = await go(ownerAuth, p.owner);
         const b = await go(otherAuth, p.other);
         const anon = await go(null, 'signed out');
@@ -458,7 +458,7 @@ export function registerActions(e: Engine) {
             title: `${j.verdict === 'confirmed' ? 'Broken access control' : 'Possible broken access control'}: ${rec.method} ${rec.host}${rec.path.split('?')[0]}`,
             status: j.verdict, proof: j.reasons.join(' '),
             evidence: { owner: p.owner, other: p.other, sends, markersFound: j.markersFound, similarity: j.similarity, objectIds: findObjectIds(rec) },
-            requestIds: [a.id, b.id, anon.id],
+            requestIds: [a.id, b.id, anon.id], leadId: ctx.leadId,
           });
         }
         results.push(row);

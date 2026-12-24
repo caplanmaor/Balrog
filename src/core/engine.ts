@@ -9,6 +9,7 @@ import {
   actorLabel, BlockedError, type ActionResult, type Actor, type Identity, type Scope, type Source, type Target, type TaskState,
 } from './types.js';
 import { registerActions } from './actions.js';
+import { registerMoreActions } from './actions2.js';
 
 export type Effect = 'read' | 'draft' | 'setting' | 'network' | 'control';
 
@@ -24,7 +25,7 @@ export interface ActionDef<S extends z.ZodType = z.ZodType> {
   testerOnly?: boolean;
   /** Network actions list every request they will send so scope, limits and approval are checked first. */
   targets?: (e: Engine, params: z.infer<S>) => { url: string; method: string }[];
-  run: (e: Engine, params: z.infer<S>, actor: Actor, reason: string | null) => Promise<RunOutput> | RunOutput;
+  run: (e: Engine, params: z.infer<S>, actor: Actor, reason: string | null, ctx: { leadId: number | null }) => Promise<RunOutput> | RunOutput;
 }
 
 export interface ProxyControl {
@@ -51,12 +52,15 @@ export class Engine extends EventEmitter {
   readonly actions = new Map<string, ActionDef>();
   services: { proxy?: ProxyControl; browser?: BrowserControl } = {};
   private nextSendAt = 0;
+  /** Bulk attacks in flight, so they can be stopped. */
+  readonly running = new Map<number, { cancelled: boolean }>();
 
   constructor(dbPath: string) {
     super();
     this.store = new Store(dbPath);
     this.redactor = new Redactor(this.store);
     registerActions(this);
+    registerMoreActions(this);
   }
 
   define<S extends z.ZodType>(def: ActionDef<S>) { this.actions.set(def.name, def as unknown as ActionDef); }
@@ -82,7 +86,7 @@ export class Engine extends EventEmitter {
     return null;
   }
 
-  async dispatch(actor: Actor, name: string, rawParams: unknown = {}, opts: { reason?: string; approvalId?: number } = {}): Promise<ActionResult> {
+  async dispatch(actor: Actor, name: string, rawParams: unknown = {}, opts: { reason?: string; approvalId?: number; leadId?: number } = {}): Promise<ActionResult> {
     const def = this.actions.get(name);
     if (!def) return { status: 'error', message: `Unknown action: ${name}` };
     const agent = actor.kind === 'agent';
@@ -93,7 +97,8 @@ export class Engine extends EventEmitter {
     if (!parsed.success) return { status: 'error', message: parsed.error.issues.map((i) => `${i.path.join('.') || 'params'}: ${i.message}`).join('; ') };
     const params: any = parsed.data;
 
-    const logBase = { author, action: name, tool: def.tool, params, reason };
+    const leadId = opts.leadId && this.store.getLead(opts.leadId) ? opts.leadId : null;
+    const logBase = { author, action: name, tool: def.tool, params, reason, leadId };
     const block = (message: string): ActionResult => {
       const logId = this.store.log({ ...logBase, outcome: 'blocked', detail: message });
       this.changed('log');
@@ -143,11 +148,11 @@ export class Engine extends EventEmitter {
         }
       }
 
-      const out = await def.run(this, params, actor, reason);
+      const out = await def.run(this, params, actor, reason, { leadId });
       let logId: number | undefined;
       if (def.effect !== 'read') {
         logId = this.store.log({ ...logBase, outcome: 'ok', detail: out.detail, undo: out.undo, approvalId });
-        this.changed('log', def.tool);
+        this.changed('log', def.tool, ...(leadId ? ['leads'] : []));
         if (agent) this.emit('event', { type: 'badge', tool: def.tool, text: reason ?? name, author });
       }
       return { status: 'ok', result: agent ? this.redactor.redactDeep(out.result) : out.result, logId };
@@ -164,7 +169,7 @@ export class Engine extends EventEmitter {
    * The only path from an action to a target. Agent sends are re-checked here for mode, take over,
    * scope, request count and rate, whatever the calling action already verified.
    */
-  async send(actor: Actor, req: { target: Target; bytes: Buffer; source: Source; reason?: string | null; identity?: string | null; timeoutMs?: number }):
+  async send(actor: Actor, req: { target: Target; bytes: Buffer; source: Source; reason?: string | null; identity?: string | null; timeoutMs?: number; leadId?: number | null }):
     Promise<{ id: number; response: RawResponse }> {
     const parsed = parseRequest(req.bytes);
     const url = urlOf(req.target, parsed.target);
@@ -180,7 +185,7 @@ export class Engine extends EventEmitter {
       this.store.kvSet('task', { ...fresh, used: { ...fresh.used, requests: fresh.used.requests + 1 } });
     }
     const id = this.store.insertRequest({
-      source: req.source, author: actorLabel(actor), reason: req.reason, identity: req.identity, method: parsed.method || '?', target: req.target,
+      source: req.source, author: actorLabel(actor), reason: req.reason, identity: req.identity, leadId: req.leadId, method: parsed.method || '?', target: req.target,
       path: parsed.target, reqHeaders: parsed.headers, reqBody: parsed.body, rawRequest: req.bytes,
     });
     const response = await sendRaw(req.target, req.bytes, { timeoutMs: req.timeoutMs });

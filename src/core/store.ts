@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import type {
-  Approval, Finding, HeaderPairs, LogEntry, Outcome, RequestRecord, RequestSummary, SenderTab, Source, Target,
+  Approval, BulkAttack, BulkResult, Finding, HeaderPairs, Lead, LogEntry, Outcome, RequestRecord, RequestSummary, SenderTab, Source, Target,
 } from './types.js';
 import { header, looksText } from './httpText.js';
 
@@ -36,13 +36,25 @@ CREATE TABLE IF NOT EXISTS sender_tabs (
   pins TEXT NOT NULL DEFAULT '[]', changed TEXT NOT NULL DEFAULT '[]', last_request_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS leads (
+  id INTEGER PRIMARY KEY, parent_id INTEGER, kind TEXT NOT NULL, title TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', author TEXT NOT NULL,
+  stop_reason TEXT, placed_by_tester INTEGER NOT NULL DEFAULT 0, pos REAL NOT NULL DEFAULT 0, ts INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bulk_attacks (
+  id INTEGER PRIMARY KEY, title TEXT NOT NULL, target TEXT NOT NULL, raw TEXT NOT NULL, type TEXT NOT NULL, payload_sets TEXT NOT NULL,
+  rate REAL NOT NULL, match TEXT NOT NULL, author TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft', total INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS bulk_results (
+  attack_id INTEGER NOT NULL, idx INTEGER NOT NULL, payloads TEXT NOT NULL, request_id INTEGER, status INTEGER, length INTEGER, ms INTEGER,
+  matches TEXT NOT NULL, error TEXT, PRIMARY KEY (attack_id, idx)
+);
 CREATE TABLE IF NOT EXISTS secrets (placeholder TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 
 const FTS_BODY_LIMIT = 64 * 1024;
 
 export interface NewRequest {
-  source: Source; author: string; reason?: string | null; identity?: string | null;
+  source: Source; author: string; reason?: string | null; identity?: string | null; leadId?: number | null;
   method: string; target: Target; path: string; reqHeaders: HeaderPairs; reqBody: Buffer; rawRequest?: Buffer | null;
 }
 export interface NewResponse {
@@ -50,17 +62,23 @@ export interface NewResponse {
 }
 export interface TrafficFilter {
   search?: string; host?: string; method?: string; status?: number; author?: string; source?: Source;
-  identity?: string; limit?: number; beforeId?: number;
+  identity?: string; limit?: number; beforeId?: number; leadId?: number;
 }
 
 const SUMMARY_COLS = `id, ts, source, author, reason, identity, method, scheme, host, port, path, status,
-  resp_length AS respLength, mime, duration_ms AS durationMs, error`;
+  resp_length AS respLength, mime, duration_ms AS durationMs, error, lead_id AS leadId`;
 
 export class Store {
   readonly db: DatabaseSync;
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec(SCHEMA);
+    // Columns added after the first release. Older project files gain them on open.
+    for (const [table, column] of [['requests', 'lead_id INTEGER'], ['action_log', 'lead_id INTEGER'], ['findings', 'lead_id INTEGER']]) {
+      const have = (this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column.split(' ')[0]);
+      if (!have) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS requests_lead ON requests(lead_id)');
   }
   close() { this.db.close(); }
 
@@ -90,10 +108,10 @@ export class Store {
   // --- requests
   insertRequest(r: NewRequest): number {
     const res = this.db.prepare(
-      `INSERT INTO requests(ts, source, author, reason, identity, method, scheme, host, port, path, req_headers, req_body, raw_request)
-       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO requests(ts, source, author, reason, identity, method, scheme, host, port, path, req_headers, req_body, raw_request, lead_id)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(Date.now(), r.source, r.author, r.reason ?? null, r.identity ?? null, r.method, r.target.scheme, r.target.host,
-      r.target.port, r.path, JSON.stringify(r.reqHeaders), this.putBody(r.reqBody), this.putBody(r.rawRequest));
+      r.target.port, r.path, JSON.stringify(r.reqHeaders), this.putBody(r.reqBody), this.putBody(r.rawRequest), r.leadId ?? null);
     const id = Number(res.lastInsertRowid);
     const reqText = r.reqHeaders.map(([k, v]) => `${k}: ${v}`).join('\n') + '\n' + this.ftsBody(r.reqBody, header(r.reqHeaders, 'content-type'));
     this.db.prepare('INSERT INTO requests_fts(rowid, url, req, resp) VALUES(?, ?, ?, ?)')
@@ -146,6 +164,7 @@ export class Store {
       else { where.push('author = ?'); args.push(f.author); }
     }
     if (f.beforeId) { where.push('id < ?'); args.push(f.beforeId); }
+    if (f.leadId) { where.push('lead_id = ?'); args.push(f.leadId); }
     const sql = `SELECT ${SUMMARY_COLS} FROM requests ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT ?`;
     return this.db.prepare(sql).all(...args, Math.min(f.limit ?? 200, 2000)) as unknown as RequestSummary[];
   }
@@ -168,16 +187,16 @@ export class Store {
 
   // --- action log
   log(e: { author: string; action: string; tool: string; params: unknown; reason?: string | null; outcome: Outcome;
-    detail?: string | null; approvalId?: number | null; undo?: unknown }): number {
+    detail?: string | null; approvalId?: number | null; undo?: unknown; leadId?: number | null }): number {
     const res = this.db.prepare(
-      'INSERT INTO action_log(ts, author, action, tool, params, reason, outcome, detail, approval_id, undo) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO action_log(ts, author, action, tool, params, reason, outcome, detail, approval_id, undo, lead_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(Date.now(), e.author, e.action, e.tool, JSON.stringify(e.params ?? null), e.reason ?? null, e.outcome, e.detail ?? null,
-      e.approvalId ?? null, e.undo === undefined ? null : JSON.stringify(e.undo));
+      e.approvalId ?? null, e.undo === undefined ? null : JSON.stringify(e.undo), e.leadId ?? null);
     return Number(res.lastInsertRowid);
   }
   private logRow = (r: any): LogEntry => ({
     id: r.id, ts: r.ts, author: r.author, action: r.action, tool: r.tool, params: JSON.parse(r.params ?? 'null'), reason: r.reason,
-    outcome: r.outcome, detail: r.detail, approvalId: r.approval_id, undoable: r.undo !== null && !r.undone, undone: !!r.undone,
+    outcome: r.outcome, detail: r.detail, approvalId: r.approval_id, undoable: r.undo !== null && !r.undone, undone: !!r.undone, leadId: r.lead_id ?? null,
   });
   listLog(f: { author?: string; afterId?: number; limit?: number; mutatingOnly?: boolean } = {}): LogEntry[] {
     const where: string[] = [];
@@ -219,12 +238,12 @@ export class Store {
   // --- findings
   addFinding(f: Omit<Finding, 'id' | 'ts' | 'agentOpinion'>): number {
     return Number(this.db.prepare(
-      'INSERT INTO findings(ts, author, kind, title, status, proof, evidence, request_ids) VALUES(?, ?, ?, ?, ?, ?, ?, ?)',
-    ).run(Date.now(), f.author, f.kind, f.title, f.status, f.proof, JSON.stringify(f.evidence), JSON.stringify(f.requestIds)).lastInsertRowid);
+      'INSERT INTO findings(ts, author, kind, title, status, proof, evidence, request_ids, lead_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(Date.now(), f.author, f.kind, f.title, f.status, f.proof, JSON.stringify(f.evidence), JSON.stringify(f.requestIds), f.leadId ?? null).lastInsertRowid);
   }
   private findingRow = (r: any): Finding => ({
     id: r.id, ts: r.ts, author: r.author, kind: r.kind, title: r.title, status: r.status, proof: r.proof,
-    evidence: JSON.parse(r.evidence), requestIds: JSON.parse(r.request_ids), agentOpinion: r.agent_opinion,
+    evidence: JSON.parse(r.evidence), requestIds: JSON.parse(r.request_ids), agentOpinion: r.agent_opinion, leadId: r.lead_id ?? null,
   });
   listFindings(): Finding[] {
     return (this.db.prepare('SELECT * FROM findings ORDER BY id DESC').all() as any[]).map(this.findingRow);
@@ -259,6 +278,77 @@ export class Store {
       .run(t.title, t.group, JSON.stringify(t.target), t.raw, t.author, JSON.stringify(t.pins), JSON.stringify(t.changed), t.lastRequestId, t.id);
   }
   deleteTab(id: number) { this.db.prepare('DELETE FROM sender_tabs WHERE id = ?').run(id); }
+
+  // --- leads (the research graph is drawn from these plus what the log shows actually ran)
+  private leadRow = (r: any): Lead => ({
+    id: r.id, parentId: r.parent_id, kind: r.kind, title: r.title, note: r.note, author: r.author, stopReason: r.stop_reason,
+    placedByTester: !!r.placed_by_tester, pos: r.pos, ts: r.ts,
+  });
+  addLead(l: Pick<Lead, 'parentId' | 'kind' | 'title' | 'note' | 'author' | 'placedByTester'>): Lead {
+    const pos = ((this.db.prepare('SELECT max(pos) AS m FROM leads').get() as any).m ?? 0) + 1;
+    const id = Number(this.db.prepare('INSERT INTO leads(parent_id, kind, title, note, author, placed_by_tester, pos, ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(l.parentId, l.kind, l.title, l.note, l.author, l.placedByTester ? 1 : 0, pos, Date.now()).lastInsertRowid);
+    return this.getLead(id)!;
+  }
+  getLead(id: number): Lead | null {
+    const r = this.db.prepare('SELECT * FROM leads WHERE id = ?').get(id);
+    return r ? this.leadRow(r) : null;
+  }
+  listLeads(): Lead[] { return (this.db.prepare('SELECT * FROM leads ORDER BY pos').all() as any[]).map(this.leadRow); }
+  saveLead(l: Lead) {
+    this.db.prepare('UPDATE leads SET parent_id = ?, kind = ?, title = ?, note = ?, stop_reason = ?, placed_by_tester = ?, pos = ? WHERE id = ?')
+      .run(l.parentId, l.kind, l.title, l.note, l.stopReason, l.placedByTester ? 1 : 0, l.pos, l.id);
+  }
+  deleteLead(id: number) { this.db.prepare('DELETE FROM leads WHERE id = ?').run(id); }
+  /** What actually ran for each lead: requests sent, the time of the latest one, and findings by status. */
+  leadActivity(): Map<number, { requests: number; lastTs: number; confirmed: number; needsReview: number; actions: number }> {
+    const out = new Map<number, { requests: number; lastTs: number; confirmed: number; needsReview: number; actions: number }>();
+    const at = (id: number) => { if (!out.has(id)) out.set(id, { requests: 0, lastTs: 0, confirmed: 0, needsReview: 0, actions: 0 }); return out.get(id)!; };
+    for (const r of this.db.prepare('SELECT lead_id AS id, count(*) AS n, max(ts) AS last FROM requests WHERE lead_id IS NOT NULL GROUP BY lead_id').all() as any[]) {
+      const a = at(r.id); a.requests = r.n; a.lastTs = r.last;
+    }
+    for (const r of this.db.prepare("SELECT lead_id AS id, count(*) AS n, max(ts) AS last FROM action_log WHERE lead_id IS NOT NULL AND outcome = 'ok' GROUP BY lead_id").all() as any[]) {
+      const a = at(r.id); a.actions = r.n; a.lastTs = Math.max(a.lastTs, r.last);
+    }
+    for (const r of this.db.prepare('SELECT lead_id AS id, status, count(*) AS n FROM findings WHERE lead_id IS NOT NULL GROUP BY lead_id, status').all() as any[]) {
+      const a = at(r.id); if (r.status === 'confirmed') a.confirmed = r.n; else a.needsReview = r.n;
+    }
+    return out;
+  }
+  setFindingLead(id: number, leadId: number | null) { this.db.prepare('UPDATE findings SET lead_id = ? WHERE id = ?').run(leadId, id); }
+
+  // --- Bulk Sender
+  private attackRow = (r: any): BulkAttack => ({
+    id: r.id, title: r.title, target: JSON.parse(r.target), raw: r.raw, type: r.type, payloadSets: JSON.parse(r.payload_sets), ratePerSec: r.rate,
+    match: JSON.parse(r.match), author: r.author, status: r.status, total: r.total,
+    done: (this.db.prepare('SELECT count(*) AS n FROM bulk_results WHERE attack_id = ?').get(r.id) as any).n,
+  });
+  saveAttack(a: Omit<BulkAttack, 'id' | 'done'> & { id?: number }): BulkAttack {
+    const args = [a.title, JSON.stringify(a.target), a.raw, a.type, JSON.stringify(a.payloadSets), a.ratePerSec, JSON.stringify(a.match), a.author, a.status, a.total];
+    let id = a.id;
+    if (id) this.db.prepare('UPDATE bulk_attacks SET title = ?, target = ?, raw = ?, type = ?, payload_sets = ?, rate = ?, match = ?, author = ?, status = ?, total = ? WHERE id = ?').run(...args, id);
+    else id = Number(this.db.prepare('INSERT INTO bulk_attacks(title, target, raw, type, payload_sets, rate, match, author, status, total) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(...args).lastInsertRowid);
+    return this.getAttack(id)!;
+  }
+  getAttack(id: number): BulkAttack | null {
+    const r = this.db.prepare('SELECT * FROM bulk_attacks WHERE id = ?').get(id);
+    return r ? this.attackRow(r) : null;
+  }
+  listAttacks(): BulkAttack[] { return (this.db.prepare('SELECT * FROM bulk_attacks ORDER BY id').all() as any[]).map(this.attackRow); }
+  deleteAttack(id: number) {
+    this.db.prepare('DELETE FROM bulk_results WHERE attack_id = ?').run(id);
+    this.db.prepare('DELETE FROM bulk_attacks WHERE id = ?').run(id);
+  }
+  clearResults(id: number) { this.db.prepare('DELETE FROM bulk_results WHERE attack_id = ?').run(id); }
+  addResult(attackId: number, r: BulkResult) {
+    this.db.prepare('INSERT OR REPLACE INTO bulk_results(attack_id, idx, payloads, request_id, status, length, ms, matches, error) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(attackId, r.idx, JSON.stringify(r.payloads), r.requestId, r.status, r.length, r.ms, JSON.stringify(r.matches), r.error);
+  }
+  listResults(attackId: number): BulkResult[] {
+    return (this.db.prepare('SELECT * FROM bulk_results WHERE attack_id = ? ORDER BY idx').all(attackId) as any[]).map((r) => ({
+      idx: r.idx, payloads: JSON.parse(r.payloads), requestId: r.request_id, status: r.status, length: r.length, ms: r.ms, matches: JSON.parse(r.matches), error: r.error,
+    }));
+  }
 
   // --- secrets vault for placeholders shown to models
   putSecret(placeholder: string, value: string) {

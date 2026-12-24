@@ -4,12 +4,13 @@ import { AgentView } from './views/Agent';
 import { TrafficView } from './views/Traffic';
 import { SenderView } from './views/Sender';
 import { AccessView } from './views/Access';
+import { BulkView } from './views/Bulk';
 import { SiteMapView, DecoderView, CompareView, HistoryView } from './views/Tools';
 import { SettingsView } from './views/Settings';
 
 const TABS: { id: string; label: string }[] = [
   { id: 'agent', label: 'Agent' }, { id: 'traffic', label: 'Traffic' }, { id: 'sitemap', label: 'Site Map' },
-  { id: 'sender', label: 'Request Sender' }, { id: 'access', label: 'Access Tester' }, { id: 'decoder', label: 'Decoder' },
+  { id: 'sender', label: 'Request Sender' }, { id: 'bulk', label: 'Bulk Sender' }, { id: 'access', label: 'Access Tester' }, { id: 'decoder', label: 'Decoder' },
   { id: 'compare', label: 'Compare' }, { id: 'history', label: 'History' }, { id: 'settings', label: 'Settings' },
 ];
 const TOOL_TAB: Record<string, string> = { findings: 'access', scope: 'settings', browser: 'access' };
@@ -42,7 +43,7 @@ export function App() {
     return () => window.removeEventListener('keydown', key);
   }, [task?.takenOver]);
 
-  const View = { agent: AgentView, traffic: TrafficView, sitemap: SiteMapView, sender: SenderView, access: AccessView, decoder: DecoderView, compare: CompareView, history: HistoryView, settings: SettingsView }[nav.tool] ?? AgentView;
+  const View = { agent: AgentView, traffic: TrafficView, sitemap: SiteMapView, sender: SenderView, bulk: BulkView, access: AccessView, decoder: DecoderView, compare: CompareView, history: HistoryView, settings: SettingsView }[nav.tool] ?? AgentView;
 
   return (
     <div className="app">

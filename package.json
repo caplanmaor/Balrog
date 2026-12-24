@@ -29,6 +29,7 @@
     "ws": "^8.23.4"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0",
     "mockttp": "^4.7.0",
     "zod": "^4.6.7"
   }

@@ -190,3 +190,56 @@ describe('Access Tester verdicts', () => {
     expect(judge(r(200, page('alice')), r(200, page('bob')), r(401, ''), []).verdict).toBe('needs_review');
   });
 });
+
+describe('research map by endpoint', () => {
+  it('folds ids into one endpoint', async () => {
+    const { endpointOf, normalizeEndpoint } = await import('../src/core/leads.js');
+    expect(endpointOf('/api/orders/1001?x=1')).toBe('/api/orders/{id}');
+    expect(endpointOf('/api/users/3f2b8c1e-1a2b-4c3d-9e8f-001122334455/files/')).toBe('/api/users/{id}/files');
+    expect(endpointOf('/')).toBe('/');
+    expect(normalizeEndpoint('GET https://shop.test/api/orders/:id')).toBe('/api/orders/{id}');
+    expect(normalizeEndpoint('api/orders/{orderId}')).toBe('/api/orders/{id}');
+  });
+  it('puts a lead on the endpoint its requests went to, and lists what nobody tested', async () => {
+    const graph = async () => (await engine.dispatch(TESTER, 'leads.graph')).result as any;
+    const g = await graph();
+    const pin = g.leads.find((l: any) => l.title === 'PIN brute force');
+    expect(pin.endpoint).toBe('/login');
+    expect(g.endpoints.find((e: any) => e.path === '/login').leadIds).toContain(pin.id);
+    // A lead placed by hand sits where its author said, before anything is sent.
+    const placed = (await engine.dispatch(AGENT, 'leads.add', { title: 'Orders by id', endpoint: 'GET /api/orders/:id' }, { reason: 'idea' })).result as any;
+    const after = await graph();
+    expect(after.endpoints.find((e: any) => e.path === '/api/orders/{id}')).toMatchObject({ seen: 0, requests: 0, leadIds: [placed.id] });
+    // Traffic nobody attached to a lead still shows, as an untested endpoint. Static files do not.
+    for (const p of ['/api/me', '/static/app.js']) {
+      const tab = await engine.dispatch(TESTER, 'sender.createTab', { target: T(), raw: raw(p) });
+      await engine.dispatch(TESTER, 'sender.send', { tabId: (tab.result as any).id });
+    }
+    const last = await graph();
+    expect(last.endpoints.find((e: any) => e.path === '/api/me')).toMatchObject({ leadIds: [], requests: 0 });
+    expect(last.endpoints.some((e: any) => e.path === '/static/app.js')).toBe(false);
+  });
+  it('accepts a claim only for a lead that had requests sent', async () => {
+    const leads = ((await engine.dispatch(TESTER, 'leads.list')).result as any).leads;
+    const untested = leads.find((l: any) => l.title === 'Orders by id');
+    const tested = leads.find((l: any) => l.title === 'PIN brute force');
+    const early = await engine.dispatch(AGENT, 'leads.update', { id: untested.id, claim: 'It is vulnerable.' }, { reason: 'claim' });
+    expect(early.status).toBe('blocked');
+    const ok = await engine.dispatch(AGENT, 'leads.update', { id: tested.id, claim: 'Pin 0001 returned 403.' }, { reason: 'claim' });
+    expect(ok.status).toBe('ok');
+    expect(((await engine.dispatch(TESTER, 'leads.list')).result as any).leads.find((l: any) => l.id === tested.id).claim).toBe('Pin 0001 returned 403.');
+    expect((await engine.dispatch(TESTER, 'scope.check', { urls: [`http://127.0.0.1:${port}/x`, 'https://example.com/'] })).result).toEqual([true, false]);
+  });
+});
+
+describe('a draft the agent prepared', () => {
+  it('counts for its lead when the tester is the one who sends it', async () => {
+    const lead = (await engine.dispatch(AGENT, 'leads.add', { title: 'Profile leak', endpoint: '/api/profile' }, { reason: 'idea' })).result as any;
+    const tab = (await engine.dispatch(AGENT, 'sender.createTab', { title: 'profile', target: T(), raw: raw('/api/profile') }, { reason: 'prepare', leadId: lead.id })).result as any;
+    const before = ((await engine.dispatch(TESTER, 'leads.list')).result as any).leads.find((l: any) => l.id === lead.id);
+    expect(before.requests).toBe(0);
+    await engine.dispatch(TESTER, 'sender.send', { tabId: tab.id });
+    const after = ((await engine.dispatch(TESTER, 'leads.list')).result as any).leads.find((l: any) => l.id === lead.id);
+    expect(after.requests).toBe(1);
+  });
+});

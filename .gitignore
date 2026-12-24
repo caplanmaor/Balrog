@@ -18,6 +18,7 @@ npm-debug.log*
 .env.*
 !.env.example
 openrouter.key
+anthropic.key
 mcp-tokens.json
 
 # Balrog data that must never be committed: project files hold recorded traffic,

@@ -169,6 +169,12 @@ export class Engine extends EventEmitter {
    * The only path from an action to a target. Agent sends are re-checked here for mode, take over,
    * scope, request count and rate, whatever the calling action already verified.
    */
+  /** The lead a draft was prepared for. Whoever presses send, the requests count for that lead. */
+  draftLead(kind: 'tab' | 'attack', id: number): number | null {
+    const made = this.store.listLog({ limit: 2000 }).find((l) => l.leadId !== null && l.outcome === 'ok' && l.detail === `${kind} ${id}`);
+    return made?.leadId && this.store.getLead(made.leadId) ? made.leadId : null;
+  }
+
   async send(actor: Actor, req: { target: Target; bytes: Buffer; source: Source; reason?: string | null; identity?: string | null; timeoutMs?: number; leadId?: number | null }):
     Promise<{ id: number; response: RawResponse }> {
     const parsed = parseRequest(req.bytes);

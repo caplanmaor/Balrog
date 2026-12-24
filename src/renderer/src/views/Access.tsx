@@ -13,6 +13,15 @@ export function AccessView({ nav, go }: ViewProps) {
   const [running, setRunning] = useState(false);
   const [finding, setFinding] = useState<number | null>(nav.findingId ?? null);
   useEffect(() => { if (nav.findingId) setFinding(nav.findingId); }, [nav.findingId]);
+  // Arriving from a lead: tick that lead's requests, and put what the run finds back on the lead.
+  useEffect(() => {
+    if (!nav.endpoint || !cands) return;
+    // "/api/orders/{id}" matches any one segment in place of {id}; the owner's requests there are the ones worth replaying.
+    const literal = (t: string) => t.replace(/[^A-Za-z0-9_/-]/g, (ch) => '\\' + ch);
+    const shape = new RegExp('^' + nav.endpoint.split('{id}').map(literal).join('[^/?]+') + '/?(\\?.*)?$');
+    const mine = cands.filter((c) => shape.test(c.path)).map((c) => c.id);
+    if (mine.length) setPicked(new Set(mine));
+  }, [nav.endpoint, cands]);
 
   // Read requests are ticked by default. Requests that change data are never ticked for you.
   const chosen = picked ?? new Set((cands ?? []).filter((c) => !c.changesData).map((c) => c.id));
@@ -25,6 +34,7 @@ export function AccessView({ nav, go }: ViewProps) {
     try {
       const out = await act('access.run', { requestIds: [...chosen], owner, other, includeUnsafe: unsafeChosen > 0 });
       const hit = out.results.filter((r: any) => r.verdict === 'confirmed').length;
+      if (nav.leadId) for (const r of out.results) if (r.findingId) await act('leads.attachFinding', { findingId: r.findingId, leadId: nav.leadId }).catch(() => {});
       toast(hit ? `${hit} confirmed. Open the finding to see the proof.` : 'Run finished. Nothing was confirmed, which is not the same as safe.');
     } catch { /* toasted */ } finally { setRunning(false); }
   };
@@ -65,7 +75,7 @@ export function AccessView({ nav, go }: ViewProps) {
         </div>
       </div>
       <div className="split grow">
-        <Pane className="grow" title={`3. Requests to replay (${chosen.size} selected)`}
+        <Pane className="grow" title={<>3. Requests to replay ({chosen.size} selected){nav.leadId ? <span className="muted small" style={{ marginLeft: 8, fontWeight: 400 }}>results go on lead {nav.leadId}</span> : null}</>}
           actions={<button className="btn primary" disabled={running || !chosen.size || owner === other} onClick={run}>{running ? 'Replaying...' : `Replay as ${owner}, ${other} and signed out`}</button>}>
           <table className="grid">
             <thead><tr><th /><th>#</th><th>Method</th><th>Host</th><th>Path</th><th>Looks like an object ID</th></tr></thead>

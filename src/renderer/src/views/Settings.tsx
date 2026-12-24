@@ -28,7 +28,8 @@ export function SettingsView(_p: ViewProps) {
   const [pass, setPass] = useState('');
   useEffect(() => { if (project) setPass(project.passthroughHosts.join('\n')); }, [project]);
   const [key, setKey] = useState(''); const [model, setModel] = useState(''); const [models, setModels] = useState<any[]>([]);
-  useEffect(() => { if (agent) setModel(agent.model); }, [agent?.model]);
+  useEffect(() => { if (agent) { setModel(agent.model); setModels([]); } }, [agent?.model, agent?.provider]);
+  const claude = agent?.provider === 'anthropic';
   const [client, setClient] = useState(''); const [fresh, setFresh] = useState<{ name: string; token: string } | null>(null);
 
   const ok = (msg: string) => () => toast(msg);
@@ -64,13 +65,18 @@ export function SettingsView(_p: ViewProps) {
       </Pane>
 
       <Pane title="Built-in agent">
-        <p className="muted small">Uses your own OpenRouter key, kept in the operating system credential store. Cookies, tokens and authorization headers are replaced with placeholders before anything goes to a model; other content of requests and responses, which may include personal data, is sent as it is.</p>
+        <p className="muted small">Uses your own key for OpenRouter or the Claude API, kept in the operating system credential store. Cookies, tokens and authorization headers are replaced with placeholders before anything goes to a model; other content of requests and responses, which may include personal data, is sent as it is.</p>
         <div className="row">
-          <label className="grow">OpenRouter API key {agent?.hasKey && <span className="chip ok">saved</span>}
-            <input type="password" value={key} placeholder={agent?.hasKey ? 'Enter a new key to replace it' : 'sk-or-...'} onChange={(e) => setKey(e.target.value)} />
+          <label>Provider
+            <select value={agent?.provider ?? 'openrouter'} onChange={(e) => app('agent.setProvider', e.target.value).then(reloadAgent)}>
+              <option value="openrouter">OpenRouter</option><option value="anthropic">Claude API</option>
+            </select>
+          </label>
+          <label className="grow">{claude ? 'Claude' : 'OpenRouter'} API key {agent?.hasKey && <span className="chip ok">{agent.keySaved ? 'saved' : 'from the environment'}</span>}
+            <input type="password" value={key} placeholder={agent?.hasKey ? 'Enter a new key to replace it' : claude ? 'sk-ant-...' : 'sk-or-...'} onChange={(e) => setKey(e.target.value)} />
           </label>
           <button className="btn primary" disabled={!key} onClick={() => app('agent.setKey', key).then(() => { setKey(''); reloadAgent(); toast('Key saved'); }).catch((e) => toast(e.message))}>Save key</button>
-          {agent?.hasKey && <button className="btn" onClick={() => app('agent.setKey', '').then(reloadAgent)}>Remove</button>}
+          {agent?.keySaved && <button className="btn" onClick={() => app('agent.setKey', '').then(reloadAgent)}>Remove</button>}
         </div>
         <div className="row">
           <label className="grow">Model

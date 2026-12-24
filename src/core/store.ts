@@ -74,7 +74,7 @@ export class Store {
     this.db = new DatabaseSync(path);
     this.db.exec(SCHEMA);
     // Columns added after the first release. Older project files gain them on open.
-    for (const [table, column] of [['requests', 'lead_id INTEGER'], ['action_log', 'lead_id INTEGER'], ['findings', 'lead_id INTEGER']]) {
+    for (const [table, column] of [['requests', 'lead_id INTEGER'], ['action_log', 'lead_id INTEGER'], ['findings', 'lead_id INTEGER'], ['leads', 'endpoint TEXT'], ['leads', 'claim TEXT']]) {
       const have = (this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column.split(' ')[0]);
       if (!have) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
     }
@@ -282,12 +282,12 @@ export class Store {
   // --- leads (the research graph is drawn from these plus what the log shows actually ran)
   private leadRow = (r: any): Lead => ({
     id: r.id, parentId: r.parent_id, kind: r.kind, title: r.title, note: r.note, author: r.author, stopReason: r.stop_reason,
-    placedByTester: !!r.placed_by_tester, pos: r.pos, ts: r.ts,
+    placedByTester: !!r.placed_by_tester, pos: r.pos, ts: r.ts, endpoint: r.endpoint ?? null, claim: r.claim ?? null,
   });
-  addLead(l: Pick<Lead, 'parentId' | 'kind' | 'title' | 'note' | 'author' | 'placedByTester'>): Lead {
+  addLead(l: Pick<Lead, 'parentId' | 'kind' | 'title' | 'note' | 'author' | 'placedByTester'> & { endpoint?: string | null }): Lead {
     const pos = ((this.db.prepare('SELECT max(pos) AS m FROM leads').get() as any).m ?? 0) + 1;
-    const id = Number(this.db.prepare('INSERT INTO leads(parent_id, kind, title, note, author, placed_by_tester, pos, ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(l.parentId, l.kind, l.title, l.note, l.author, l.placedByTester ? 1 : 0, pos, Date.now()).lastInsertRowid);
+    const id = Number(this.db.prepare('INSERT INTO leads(parent_id, kind, title, note, author, placed_by_tester, pos, ts, endpoint) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(l.parentId, l.kind, l.title, l.note, l.author, l.placedByTester ? 1 : 0, pos, Date.now(), l.endpoint ?? null).lastInsertRowid);
     return this.getLead(id)!;
   }
   getLead(id: number): Lead | null {
@@ -296,8 +296,12 @@ export class Store {
   }
   listLeads(): Lead[] { return (this.db.prepare('SELECT * FROM leads ORDER BY pos').all() as any[]).map(this.leadRow); }
   saveLead(l: Lead) {
-    this.db.prepare('UPDATE leads SET parent_id = ?, kind = ?, title = ?, note = ?, stop_reason = ?, placed_by_tester = ?, pos = ? WHERE id = ?')
-      .run(l.parentId, l.kind, l.title, l.note, l.stopReason, l.placedByTester ? 1 : 0, l.pos, l.id);
+    this.db.prepare('UPDATE leads SET parent_id = ?, kind = ?, title = ?, note = ?, stop_reason = ?, placed_by_tester = ?, pos = ?, endpoint = ?, claim = ? WHERE id = ?')
+      .run(l.parentId, l.kind, l.title, l.note, l.stopReason, l.placedByTester ? 1 : 0, l.pos, l.endpoint, l.claim, l.id);
+  }
+  /** Every recorded path with how often it was requested, split by the lead the request was sent for. */
+  pathCounts(): { scheme: string; host: string; port: number; path: string; leadId: number | null; n: number; firstId: number }[] {
+    return this.db.prepare('SELECT scheme, host, port, path, lead_id AS leadId, count(*) AS n, min(id) AS firstId FROM requests GROUP BY scheme, host, port, path, lead_id').all() as any[];
   }
   deleteLead(id: number) { this.db.prepare('DELETE FROM leads WHERE id = ?').run(id); }
   /** What actually ran for each lead: requests sent, the time of the latest one, and findings by status. */

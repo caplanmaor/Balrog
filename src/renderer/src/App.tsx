@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { act, app, onEvent, onToast, useLive, type Nav } from './api';
 import { AgentView } from './views/Agent';
 import { TrafficView } from './views/Traffic';
@@ -8,19 +8,26 @@ import { BulkView } from './views/Bulk';
 import { SiteMapView, DecoderView, CompareView, HistoryView } from './views/Tools';
 import { SettingsView } from './views/Settings';
 
-const TABS: { id: string; label: string }[] = [
-  { id: 'agent', label: 'Agent' }, { id: 'traffic', label: 'Traffic' }, { id: 'sitemap', label: 'Site Map' },
-  { id: 'sender', label: 'Request Sender' }, { id: 'bulk', label: 'Bulk Sender' }, { id: 'access', label: 'Access Tester' }, { id: 'decoder', label: 'Decoder' },
-  { id: 'compare', label: 'Compare' }, { id: 'history', label: 'History' }, { id: 'settings', label: 'Settings' },
+// What the tester looks at all day sits in the bar; the workbenches they reach for now and then sit under Tools.
+const MAIN: { id: string; label: string }[] = [
+  { id: 'agent', label: 'Research' }, { id: 'traffic', label: 'Traffic' }, { id: 'sitemap', label: 'Site map' }, { id: 'history', label: 'History' },
+];
+const TOOLS: { id: string; label: string }[] = [
+  { id: 'sender', label: 'Request Sender' }, { id: 'bulk', label: 'Bulk Sender' }, { id: 'access', label: 'Access Tester' },
+  { id: 'decoder', label: 'Decoder' }, { id: 'compare', label: 'Compare' },
 ];
 const TOOL_TAB: Record<string, string> = { findings: 'access', scope: 'settings', browser: 'access' };
+const MODE_HINT: Record<string, string> = { manual: 'agent only reads', assist: 'agent prepares, you send', auto: 'agent sends within scope and limits' };
 
 export function App() {
   const [nav, setNav] = useState<Nav>({ tool: 'agent' });
   const [badges, setBadges] = useState<Record<string, string>>({});
   const [toasts, setToasts] = useState<{ id: number; msg: string }[]>([]);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const toolsRef = useRef<HTMLDivElement>(null);
   const [task] = useLive<any>(() => act('task.get'), ['task']);
   const [info] = useLive<any>(() => app('info'), ['proxy']);
+  const [scope] = useLive<any>(() => act('scope.get'), ['scope', 'settings', 'task']);
   const [project, reloadProject] = useLive<any>(() => act('project.info'), ['settings']);
 
   // The agent never switches tabs: it leaves a badge and the tester decides when to look.
@@ -34,8 +41,16 @@ export function App() {
     setToasts((t) => [...t.slice(-3), { id, msg }]);
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 6000);
   }), []);
+  useEffect(() => {
+    if (!toolsOpen) return;
+    const close = (e: MouseEvent | KeyboardEvent) => {
+      if (e instanceof KeyboardEvent ? e.key === 'Escape' : !toolsRef.current?.contains(e.target as Node)) setToolsOpen(false);
+    };
+    window.addEventListener('mousedown', close); window.addEventListener('keydown', close);
+    return () => { window.removeEventListener('mousedown', close); window.removeEventListener('keydown', close); };
+  }, [toolsOpen]);
 
-  const go = (n: Nav) => { setNav(n); setBadges((b) => { const { [n.tool]: _gone, ...rest } = b; return rest; }); };
+  const go = (n: Nav) => { setNav(n); setToolsOpen(false); setBadges((b) => { const { [n.tool]: _gone, ...rest } = b; return rest; }); };
   const takeOver = () => act(task?.takenOver ? 'task.handBack' : 'task.takeOver', task?.takenOver ? { note: '' } : {}).catch(() => {});
   useEffect(() => {
     const key = (e: KeyboardEvent) => { if (e.key === 'F9') { e.preventDefault(); if (!task?.takenOver) act('task.takeOver').catch(() => {}); } };
@@ -44,35 +59,60 @@ export function App() {
   }, [task?.takenOver]);
 
   const View = { agent: AgentView, traffic: TrafficView, sitemap: SiteMapView, sender: SenderView, bulk: BulkView, access: AccessView, decoder: DecoderView, compare: CompareView, history: HistoryView, settings: SettingsView }[nav.tool] ?? AgentView;
+  const tab = (t: { id: string; label: string }) => (
+    <button key={t.id} className={nav.tool === t.id ? 'tab active' : 'tab'} aria-current={nav.tool === t.id ? 'page' : undefined} onClick={() => go({ tool: t.id })}>
+      {t.label}
+      {badges[t.id] && <span className="badge" title={badges[t.id]}>New</span>}
+    </button>
+  );
+  const activeTool = TOOLS.find((t) => t.id === nav.tool);
+  const toolBadges = TOOLS.filter((t) => badges[t.id]).length;
+  const rule = scope?.scope.include[0];
+  const mode: string = task?.mode ?? 'assist';
 
   return (
     <div className="app">
       <header className="topbar">
-        <div className="brand"><span className="flame" />Balrog</div>
-        <nav className="tabs">
-          {TABS.map((t) => (
-            <button key={t.id} className={nav.tool === t.id ? 'tab active' : 'tab'} onClick={() => go({ tool: t.id })}>
-              {t.label}
-              {badges[t.id] && <span className="badge" title={badges[t.id]}>New</span>}
-            </button>
-          ))}
-        </nav>
-        <div className="controls">
-          <span className={info?.proxy.running ? 'dot on' : 'dot'} title={info?.proxy.running ? `Proxy listening on 127.0.0.1:${info.proxy.port}` : 'Proxy stopped'} />
-          <span className="muted small">{info?.proxy.running ? `:${info.proxy.port}` : 'proxy off'}</span>
-          <div className="segmented" title="Manual: the agent only reads. Assist: it prepares, you send. Auto: it sends in-scope requests within limits.">
-            {(['manual', 'assist', 'auto'] as const).map((m) => (
-              <button key={m} className={task?.mode === m ? 'on' : ''} onClick={() => act('task.setMode', { mode: m }).catch(() => {})}>{m[0].toUpperCase() + m.slice(1)}</button>
-            ))}
+        <div className="topbar-left">
+          <div className="brand">
+            <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20"><circle cx="10" cy="10" r="9" fill="#3B5BFF" /><circle cx="10" cy="12" r="4" fill="#fff" /></svg>
+            Balrog
           </div>
-          {task?.limits && <span className="muted small" title="Agent requests used of the task limit">{task.used.requests}/{task.limits.maxRequests}</span>}
-          <button className={task?.takenOver ? 'btn primary' : 'btn danger'} onClick={takeOver} title={task?.takenOver ? 'Let the agent continue. It is told what you changed and sent.' : 'Stop new agent requests now (F9). Every tab stays as it is.'}>
+          <nav className="tabs" aria-label="Main">
+            {MAIN.map(tab)}
+            <div className="menu-wrap" ref={toolsRef}>
+              <button className={activeTool ? 'tab active' : 'tab'} aria-expanded={toolsOpen} onClick={() => setToolsOpen(!toolsOpen)}>
+                {activeTool ? activeTool.label : 'Tools'} ▾
+                {toolBadges > 0 && !toolsOpen && <span className="badge" title="An agent left something in a tool">New</span>}
+              </button>
+              {toolsOpen && <div className="menu">{TOOLS.map(tab)}</div>}
+            </div>
+          </nav>
+        </div>
+        <div className="controls">
+          <button className="target tab" onClick={() => go({ tool: 'settings' })} title={info?.proxy.running ? `Proxy listening on 127.0.0.1:${info.proxy.port}. Click to change scope.` : 'The proxy is stopped. Click to open Settings.'}>
+            <span className={info?.proxy.running && scope?.scope.include.length ? 'dot on' : 'dot'} />
+            {rule ? <><b>In scope</b> <span className="mono">{rule.host}{rule.port ? `:${rule.port}` : ''}</span>{scope.scope.include.length > 1 ? ` +${scope.scope.include.length - 1}` : ''}</> : <b>No scope set</b>}
+          </button>
+          <div className="tw">
+            <div className="segmented modes" role="group" aria-label="Agent mode">
+              {(['manual', 'assist', 'auto'] as const).map((m) => (
+                <button key={m} className={mode === m ? 'on' : ''} aria-pressed={mode === m} onClick={() => act('task.setMode', { mode: m }).catch(() => {})}>{m[0].toUpperCase() + m.slice(1)}</button>
+              ))}
+            </div>
+            <div className="tip right">
+              <b>{mode[0].toUpperCase() + mode.slice(1)}:</b> {MODE_HINT[mode]}<br />
+              <span className="dim">{task?.limits ? `Agent requests ${task.used.requests} / ${task.limits.maxRequests}` : 'No request limit set'} · {info?.proxy.running ? `Proxy on :${info.proxy.port}` : 'Proxy off'}</span>
+            </div>
+          </div>
+          <button className={task?.takenOver ? 'btn primary big' : 'btn big'} onClick={takeOver} title={task?.takenOver ? 'Let the agent continue. It is told what you changed and sent.' : 'Stop new agent requests now (F9). Every tab stays as it is.'}>
             {task?.takenOver ? 'Hand back' : 'Take over'}
           </button>
+          <button className={nav.tool === 'settings' ? 'tab active' : 'tab'} onClick={() => go({ tool: 'settings' })}>Settings</button>
         </div>
       </header>
       {task?.takenOver && <div className="banner">You have taken over. No agent requests are being sent. Tabs are as the agent left them.</div>}
-      <main className="view"><View nav={nav} go={go} /></main>
+      <main className={nav.tool === 'agent' ? 'view flush' : 'view'}><View nav={nav} go={go} /></main>
       <div className="toasts">{toasts.map((t) => <div key={t.id} className="toast">{t.msg}</div>)}</div>
       {project && !project.permissionConfirmed && (
         <div className="modal-back">
@@ -80,7 +120,7 @@ export function App() {
             <h2>Before you start</h2>
             <p>Balrog sends real requests to real systems. Only test targets you own or have written permission to test, and follow the rules of any bug bounty program, including its limits on automated testing.</p>
             <p className="muted">Requests that have been sent cannot be undone.</p>
-            <button className="btn primary" onClick={() => act('project.confirmPermission').then(reloadProject)}>I have permission to test my targets</button>
+            <button className="btn primary big" onClick={() => act('project.confirmPermission').then(reloadProject)}>I have permission to test my targets</button>
           </div>
         </div>
       )}

@@ -5,7 +5,7 @@ Every control the agent uses is also a manual control, and the app is fully usab
 
 ![A confirmed access control finding with all three request and response pairs](docs/finding.png)
 
-![The Agent tab: chat on the left, the research graph on the right](docs/research-graph.png)
+![The Research tab: the agent on the left, the map of endpoints and leads on the right](docs/research-graph.png)
 
 ## Run it
 
@@ -45,7 +45,7 @@ TypeScript throughout: Electron shell, React interface, Node core.
 | `src/core/redact.ts` | Swaps cookies, tokens and authorization values for placeholders before text reaches a model, and restores them on send. |
 | `src/core/mcp.ts` | MCP server for outside agents: loopback only, one revocable token per client. |
 | `src/core/store.ts` | One SQLite file per project, full-text search, bodies stored once by hash. |
-| `src/main/agent.ts` | Built-in agent through OpenRouter with the tester's own key. |
+| `src/main/agent.ts` | Built-in agent through OpenRouter or the Claude API, with the tester's own key. |
 | `src/renderer` | The interface. |
 
 ## What works today
@@ -56,19 +56,20 @@ TypeScript throughout: Electron shell, React interface, Node core.
 - Access Tester: two profiles to a proven IDOR. A finding is confirmed only when the other user's response contains the owner's data.
 - Manual, Assist and Auto modes, take over (F9) and hand back, approvals for requests that may change data, request and rate limits, action log with undo for settings and tab edits.
 - Bulk Sender: marked positions, sniper, battering ram, pitchfork and cluster bomb, payload lists, rate, match rules, and results grouped with the rarest response first. An agent's attack is checked against scope and the request limit before the first byte, and take over stops it mid-run.
-- Research graph on the Agent tab: areas and leads, lit paths for confirmed findings, dimmed dead ends that keep their reason, and no node with more than five branches. A lead counts as tested only if requests were sent for it.
+- Research tab, the first screen. On the left, the agent: its conclusion so far, its steps (each opens to the actions behind it), and one card for whatever is waiting on you, either an approval or requests it prepared for you to send. On the right, the map: every endpoint seen in scope, including the ones nobody has tested, and the leads on each. It can be read as a graph or as a list, filtered and searched.
+- A lead counts as tested only if requests were sent for it, whoever pressed send. What the requests showed is recorded as a claim and shown as "evidence found, not proven". Only a two-user Access Tester run turns a lead red: "Prove with Access Tester" on a lead ticks the owner's requests for that endpoint and puts the result back on the lead. Dead ends stay on the map, dashed, with their reason.
 - Decoder (with nested-encoding detection), Compare, Site Map.
-- MCP server and a built-in agent, both calling the same actions.
+- MCP server and a built-in agent, both calling the same actions. The built-in agent runs on OpenRouter or the Claude API (pick the provider in Settings; `ANTHROPIC_API_KEY` in the environment also works). It was run against the demo shop on `claude-opus-5-6`; the OpenRouter path is untested.
 
 ## Not built yet
 
-Callbacks, Nuclei scanning, Sequencer, plugins, the Research tab, agent control of the browser (clicking and typing through the DevTools protocol), test recipes other than IDOR, pins in Bulk Sender, AI-named groups in the graph (the app groups by status for now), multiple projects, packaged installers, and the offer to download Chromium when no browser is installed.
+Callbacks, Nuclei scanning, Sequencer, plugins, agent control of the browser (clicking and typing through the DevTools protocol), test recipes other than IDOR, pins in Bulk Sender, AI-named groups in the graph (the app groups by status for now), multiple projects, packaged installers, and the offer to download Chromium when no browser is installed.
 
 ## Known limits
 
 - Electron's Node uses BoringSSL, which rejects some of the proxy library's upstream TLS settings. `src/main/tlsCompat.ts` falls back to BoringSSL defaults, so the upstream TLS fingerprint is BoringSSL's. Moving the proxy into a plain Node sidecar process would remove this.
 - Only verified on Windows so far. The compatibility checklist in the design (Google sign-in, Cloudflare, 50 varied sites, 100,000-request history, long-lived WebSockets) has not been run.
-- Spend limits depend on the cost OpenRouter reports per call.
+- Spend limits depend on the cost OpenRouter reports per call; for the Claude API the cost is estimated from token counts and a price table in `agent.ts`.
 - Response bodies sent to a model can contain personal data. Secrets in headers, cookies and common token fields are replaced; other content is not.
 
 ## Licence

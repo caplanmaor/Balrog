@@ -47,6 +47,7 @@ async function main() {
     'tokens.revoke': (name: string) => tokens.revoke(name),
     'agent.settings': () => agent.settings(),
     'agent.setKey': (key: string) => agent.setKey(key),
+    'agent.setProvider': (p: 'openrouter' | 'anthropic') => agent.setProvider(p),
     'agent.setModel': (model: string) => agent.setModel(model),
     'agent.models': () => agent.models(),
     'agent.chat': () => agent.chat(),
@@ -67,7 +68,7 @@ async function main() {
   });
 
   win = new BrowserWindow({
-    width: 1440, height: 900, minWidth: 900, minHeight: 600, backgroundColor: '#14110f', title: 'Balrog', autoHideMenuBar: true,
+    width: 1440, height: 900, minWidth: 900, minHeight: 600, backgroundColor: '#F6F7F9', title: 'Balrog', autoHideMenuBar: true,
     webPreferences: { preload: path.join(here, '../preload/index.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
   // The window shows only the app itself. Target content is never loaded here: it opens in the separate test browser.

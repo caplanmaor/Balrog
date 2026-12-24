@@ -3,7 +3,8 @@ import type { Engine } from './engine.js';
 import { actorLabel, BlockedError, type BulkAttack, type BulkResult } from './types.js';
 import { looksText, parseRequest, prepareRaw, urlOf } from './httpText.js';
 import { groupResults, MARK, plan, positions } from './bulk.js';
-import { isWithin, viewLeads } from './leads.js';
+import { graphOf, isWithin, normalizeEndpoint, viewLeads } from './leads.js';
+import { inScope } from './scope.js';
 
 const targetSchema = z.object({ scheme: z.enum(['http', 'https']), host: z.string().min(1), port: z.number().int().min(1).max(65535) });
 const none = z.object({});
@@ -95,13 +96,14 @@ export function registerMoreActions(e: Engine) {
       const gap = 1000 / attack.ratePerSec;
       let stopped: string | null = null;
       let sent = 0;
+      const leadId = ctx.leadId ?? e.draftLead('attack', attack.id);
       try {
         for (let idx = 0; idx < requests.length; idx++) {
           if (flag.cancelled) { stopped = 'Stopped'; break; }
           const started = Date.now();
           const row: BulkResult = { idx, payloads: requests[idx].payloads, requestId: null, status: null, length: null, ms: null, matches: rules.map(() => 0), error: null };
           try {
-            const { id, response } = await e.send(actor, { target: attack.target, bytes: prepareRaw(requests[idx].raw), source: 'bulk', reason: reason ?? `Bulk Sender: ${attack.title}`, leadId: ctx.leadId });
+            const { id, response } = await e.send(actor, { target: attack.target, bytes: prepareRaw(requests[idx].raw), source: 'bulk', reason: reason ?? `Bulk Sender: ${attack.title}`, leadId });
             const text = response.body.toString('utf8');
             Object.assign(row, { requestId: id, status: response.status, length: response.body.length, ms: Math.round(response.durationMs), error: response.error, matches: rules.map((re) => text.match(re)?.length ?? 0) });
             sent++;
@@ -155,23 +157,38 @@ export function registerMoreActions(e: Engine) {
     run: (e) => ({ result: { leads: viewLeads(e.store), links: e.store.kvGet('leads.links', []) } }),
   });
   e.define({
+    name: 'scope.check', tool: 'scope', effect: 'read', schema: z.object({ urls: z.array(z.string()).max(200) }),
+    description: 'Say whether each URL is in scope.',
+    run: (e, p) => ({ result: p.urls.map((u) => inScope(e.scope, u)) }),
+  });
+  e.define({
+    name: 'leads.graph', tool: 'agent', effect: 'read', schema: none,
+    description: 'The research map by endpoint: every in-scope endpoint seen in traffic, the leads on each, and which endpoints nobody has tested.',
+    run: (e) => ({ result: { ...graphOf(e.store, e.scope), links: e.store.kvGet('leads.links', []) } }),
+  });
+  e.define({
     name: 'leads.add', tool: 'agent', effect: 'draft',
     schema: z.object({
       title: z.string().min(1).max(120), kind: z.enum(['area', 'lead', 'group']).default('lead'),
       parentId: z.number().int().nullable().default(null), note: z.string().max(2000).default(''),
+      endpoint: z.string().max(300).nullable().default(null).describe('The path this lead concerns, with ids written as {id}, like /api/orders/{id}. It places the lead on the map before anything is sent.'),
     }),
     description: 'Add a node to the research graph: an area (part of the target or stack), a lead (one idea to test) or a group. Pass the returned id as `leadId` on the actions that test it.',
     run: (e, p, actor) => {
       if (p.parentId !== null && !e.store.getLead(p.parentId)) throw new Error(`No lead ${p.parentId}`);
-      const lead = e.store.addLead({ ...p, author: actorLabel(actor), placedByTester: actor.kind === 'tester' });
+      const lead = e.store.addLead({ ...p, endpoint: p.endpoint ? normalizeEndpoint(p.endpoint) : null, author: actorLabel(actor), placedByTester: actor.kind === 'tester' });
       e.changed('leads');
       return { result: lead, detail: `lead ${lead.id}: ${lead.title}` };
     },
   });
   e.define({
     name: 'leads.update', tool: 'agent', effect: 'draft',
-    schema: z.object({ id: z.number().int(), title: z.string().min(1).max(120).optional(), note: z.string().max(2000).optional(), parentId: z.number().int().nullable().optional() }),
-    description: 'Rename a lead, change its note, or move it under another node. Agents cannot move or rename anything the tester placed by hand.',
+    schema: z.object({
+      id: z.number().int(), title: z.string().min(1).max(120).optional(), note: z.string().max(2000).optional(), parentId: z.number().int().nullable().optional(),
+      endpoint: z.string().max(300).nullable().optional(),
+      claim: z.string().max(600).nullable().optional().describe('One sentence on the problem the requests sent for this lead showed, such as another user\'s data in the response. Only for a problem: when the requests showed the control works, stop the lead with leads.stop instead. Refused until a request has been sent for it. It is shown as evidence, never as proof.'),
+    }),
+    description: 'Rename a lead, change its note, endpoint or claim, or move it under another node. Agents cannot move or rename anything the tester placed by hand.',
     run: (e, p, actor) => {
       const lead = e.store.getLead(p.id);
       if (!lead) throw new Error(`No lead ${p.id}`);
@@ -185,6 +202,12 @@ export function registerMoreActions(e: Engine) {
       }
       if (p.title !== undefined) lead.title = p.title;
       if (p.note !== undefined) lead.note = p.note;
+      if (p.endpoint !== undefined) lead.endpoint = p.endpoint ? normalizeEndpoint(p.endpoint) : null;
+      if (p.claim !== undefined) {
+        // A claim is about what ran. With nothing sent there is nothing to make a claim about.
+        if (p.claim && !(e.store.leadActivity().get(lead.id)?.requests)) throw new BlockedError('No request has been sent for this lead, so there is no evidence to describe yet. Send one with this leadId first.');
+        lead.claim = p.claim || null;
+      }
       if (actor.kind === 'tester' && (moving || renaming)) lead.placedByTester = true;
       e.store.saveLead(lead);
       e.changed('leads');
@@ -276,7 +299,7 @@ export function registerMoreActions(e: Engine) {
       return {
         result: {
           lead,
-          requests: e.store.listRequests({ leadId: p.id, limit: 200 }),
+          requests: e.store.listRequests({ leadId: p.id, limit: 200 }).reverse(),
           findings: e.store.listFindings().filter((f) => f.leadId === p.id),
           attempts: e.store.listLog({ limit: 1000 }).filter((l) => l.leadId === p.id).slice(0, 100),
         },

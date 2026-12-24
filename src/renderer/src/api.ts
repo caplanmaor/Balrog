@@ -7,7 +7,7 @@ interface Bridge {
 }
 declare global { interface Window { balrog: Bridge } }
 
-export type Nav = { tool: string; requestId?: number; tabId?: number; findingId?: number };
+export type Nav = { tool: string; requestId?: number; tabId?: number; findingId?: number; leadId?: number; endpoint?: string };
 
 const toastListeners = new Set<(msg: string) => void>();
 export const toast = (msg: string) => toastListeners.forEach((l) => l(msg));

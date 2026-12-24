@@ -82,6 +82,10 @@ export interface Lead {
   author: string;
   /** Set when someone stopped working on it. The reason is kept so a dead end explains itself. */
   stopReason: string | null;
+  /** The path this lead concerns, like /api/orders/{id}. When unset it is worked out from the requests sent for the lead. */
+  endpoint: string | null;
+  /** What the requests sent for this lead showed, in the author's words. Evidence, not proof: only a finding confirms. */
+  claim: string | null;
   /** True once the tester placed or renamed it by hand; agents then leave its position alone. */
   placedByTester: boolean;
   pos: number;

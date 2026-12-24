@@ -289,7 +289,7 @@ export function registerActions(e: Engine) {
       const tab = e.store.getTab(p.tabId);
       if (!tab) throw new Error(`No tab ${p.tabId}`);
       const bytes = prepareRaw(tab.raw, p);
-      const { id, response } = await e.send(actor, { target: tab.target, bytes, source: 'sender', reason, timeoutMs: p.timeoutMs, leadId: ctx.leadId });
+      const { id, response } = await e.send(actor, { target: tab.target, bytes, source: 'sender', reason, timeoutMs: p.timeoutMs, leadId: ctx.leadId ?? e.draftLead('tab', tab.id) });
       const fresh = e.store.getTab(p.tabId);
       if (fresh) { fresh.lastRequestId = id; e.store.saveTab(fresh); }
       return { result: viewRequest(e.store.getRequest(id)!, 100_000), detail: `request ${id}: ${response.status ?? response.error}` };

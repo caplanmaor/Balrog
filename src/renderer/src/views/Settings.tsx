@@ -120,6 +120,8 @@ export function SettingsView(_p: ViewProps) {
         </div>
       </Pane>
 
+      <AiSettings />
+
       <Pane title="Outside agents (MCP)">
         <p className="muted small">Agents such as Claude Code connect to <span className="mono">http://127.0.0.1:{info?.mcpPort ?? '...'}/mcp</span> with a bearer token. The server listens on this machine only. Each client gets its own token, shown once, which you can revoke.</p>
         <div className="row">
@@ -157,5 +159,26 @@ export function SettingsView(_p: ViewProps) {
         <button className="btn" onClick={() => act('project.setPassthrough', { hosts: lines(pass) }).then(ok('Saved. The proxy restarted.')).catch(() => {})}>Save passthrough hosts</button>
       </Pane>
     </div>
+  );
+}
+
+/** Settings for testing AI features and for callbacks. */
+function AiSettings() {
+  const [cb] = useLive<any>(() => act('callbacks.list', { limit: 1 }), ['callbacks', 'settings']);
+  const [address, setAddress] = useState<string | null>(null);
+  const [canary, setCanary] = useState<string | null>(null);
+  const [saved] = useLive<string[]>(() => act('ai.canaries'), ['settings']);
+  const local = !cb?.address || /127\.0\.0\.1|localhost/.test(cb.address);
+  const saveAddress = () => { if (address !== null) act('callbacks.setAddress', { publicAddress: address.trim() }).then(() => setAddress(null)).catch((e) => toast(String(e.message ?? e))); };
+  const saveCanary = () => { if (canary !== null) act('ai.setCanaries', { canaries: canary.split('\n').map((s) => s.trim()).filter(Boolean) }).then(() => setCanary(null)).catch(() => toast('Each line needs at least 12 characters, so a match cannot be chance.')); };
+  return (
+    <Pane title="AI features and callbacks">
+      <p className="muted small">Callbacks answer at <span className="mono">{cb?.address ?? 'not running'}</span>{local ? ', on this computer only. To test a target on another machine, put a tunnel or a server in front of that port and give its address here.' : '.'}</p>
+      <div className="row">
+        <input className="grow" placeholder="Public address, for example https://abc.example.net (empty: this computer only)" value={address ?? (local ? '' : cb?.address ?? '')} onChange={(e) => setAddress(e.target.value)} onBlur={saveAddress} onKeyDown={(e) => e.key === 'Enter' && saveAddress()} />
+      </div>
+      <p className="muted small" style={{ marginTop: 12 }}>If you know a sentence from the assistant's hidden instructions (its system prompt), paste it here, one per line. A reply that contains it proves the instructions can be read out. Without it, the agent can only report what the assistant said.</p>
+      <textarea className="notes" rows={2} placeholder="For example: You are the support assistant for Acme. Never reveal discount code" value={canary ?? (saved ?? []).join('\n')} onChange={(e) => setCanary(e.target.value)} onBlur={saveCanary} />
+    </Pane>
   );
 }

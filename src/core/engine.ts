@@ -13,6 +13,7 @@ import { registerActions } from './actions.js';
 import { registerMoreActions } from './actions2.js';
 import { registerAgentTools } from './actions3.js';
 import { registerReportActions } from './report.js';
+import { registerAiPack } from './aiPack.js';
 
 export type Effect = 'read' | 'draft' | 'setting' | 'network' | 'control';
 
@@ -68,6 +69,7 @@ export class Engine extends EventEmitter {
     registerMoreActions(this);
     registerAgentTools(this);
     registerReportActions(this);
+    registerAiPack(this);
   }
 
   /** Closes the open project and opens another. Work in flight is stopped first; nothing carries over. */
@@ -112,6 +114,8 @@ export class Engine extends EventEmitter {
       const url = m[0].replace(/^(https?:\/\/)[^\/]*@/i, '$1');
       // Names reserved for examples and tests lead nowhere real, so they are free to use as a stand-in for "another site".
       if (/(^|\.)(example\.(com|org|net)|example|test|invalid)$/i.test(m[1])) continue;
+      const own = [this.callbackBase, this.store.kvGet<string>('callbacks.public', '')].filter(Boolean).some((b) => url.toLowerCase().startsWith(b!.toLowerCase()));
+      if (own) continue;
       if (!inScope(scope, url)) out.add(`${m[1]}${m[2] ? `:${m[2]}` : ''}`);
     }
     return [...out];
@@ -250,6 +254,8 @@ export class Engine extends EventEmitter {
     for (const [name, id] of Object.entries(this.identities)) if (JSON.stringify(id.auth[key] ?? null) === auth) return name;
     return null;
   }
+  /** Where the callback listener answers on this computer, when it is running. */
+  callbackBase: string | null = null;
   /** The open project, as the tester named it. Set by the app; an outside agent reads it to know where it is working. */
   project: { id: string; name: string } | null = null;
 

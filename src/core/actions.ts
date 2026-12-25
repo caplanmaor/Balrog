@@ -9,6 +9,7 @@ import { inScope, SAFE_METHODS } from './scope.js';
 import { endpointOf } from './leads.js';
 import { authHeadersOf, buildReplay, findObjectIds, judge, type Verdict } from './accessTester.js';
 import { signInUser } from './actions3.js';
+import { assembleStream, isStream } from './aiPack.js';
 import { makeJwt, DECODER_OPS, diffLines, peel, transform } from './decoder.js';
 
 const targetSchema = z.object({ scheme: z.enum(['http', 'https']), host: z.string().min(1), port: z.number().int().min(1).max(65535) });
@@ -34,7 +35,8 @@ export function viewRequest(r: RequestRecord, maxBody = 200_000) {
   const response = r.status === null
     ? ''
     : headText(`HTTP/1.1 ${r.status}`, respHeaders) + '\r\n\r\n' + bodyText(respBody, r.mime, maxBody);
-  return { ...summary, url: urlOfRecord(r), request, response };
+  const stream = r.status !== null && isStream(r) ? assembleStream(respBody.toString('utf8')) : '';
+  return { ...summary, url: urlOfRecord(r), request, response: stream ? `${response}\r\n\r\n--- The streamed reply, put together ---\r\n${stream.slice(0, maxBody)}` : response };
 }
 
 const tabView = (t: SenderTab) => {

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { act, actionLabel, time, useLive } from '../api';
+import { act, actionLabel, time, toast, useLive } from '../api';
 import type { ViewProps } from '../App';
 import { Author, Pane } from './shared';
 
@@ -37,6 +37,52 @@ export function SiteMapView({ go }: ViewProps) {
 }
 
 const OPS = ['base64-encode', 'base64-decode', 'base64url-decode', 'url-encode', 'url-decode', 'hex-encode', 'hex-decode', 'html-encode', 'html-decode', 'jwt-decode', 'md5', 'sha1', 'sha256'];
+
+/** Addresses Balrog listens on, and what contacted them. */
+export function CallbacksView(_p: ViewProps) {
+  const [data] = useLive<any>(() => act('callbacks.list', {}), ['callbacks', 'settings']);
+  const [note, setNote] = useState('');
+  const [open, setOpen] = useState<number | null>(null);
+  const make = () => act('callbacks.new', { note }).then((r) => { setNote(''); void navigator.clipboard.writeText(r.url); toast('New address copied.'); }).catch((e) => toast(String(e.message ?? e)));
+  const hits: any[] = data?.hits ?? [];
+  const local = !data?.address || /127\.0\.0\.1|localhost/.test(data.address);
+  return (
+    <div className="stack">
+      <Pane title="Callbacks" className="cb-top" actions={<span className="muted small">{data?.address ? <>Listening at <span className="mono">{data.address}</span></> : 'Not running'}</span>}>
+        <p className="muted small">An address that records whatever contacts it. Put one in a URL parameter, a webhook field, a document or a message to an assistant: if the target, or an assistant inside it, reaches out, it shows here. {local ? 'It answers on this computer only, so it works for targets running here. For a target elsewhere, set a public address in Settings.' : 'Targets reach it at the public address set in Settings.'}</p>
+        <div className="row">
+          <input className="grow" placeholder="What it is for, for example: avatar URL field" value={note} onChange={(e) => setNote(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && make()} />
+          <button className="btn primary" disabled={!data?.address} onClick={make}>New address</button>
+        </div>
+        {(data?.callbacks ?? []).length > 0 && (
+          <table className="t">
+            <thead><tr><th>Address</th><th>For</th><th>By</th><th>Made</th><th>Contacts</th></tr></thead>
+            <tbody>{data.callbacks.slice(0, 30).map((c: any) => (
+              <tr key={c.token} className="click" title="Copy the address" onClick={() => { void navigator.clipboard.writeText(`${data.address}/c/${c.token}`); toast('Address copied.'); }}>
+                <th scope="row"><code>/c/{c.token}</code></th><td>{c.note}</td><td><Author author={c.author} /></td><td className="mono muted">{time(c.ts)}</td>
+                <td>{c.hits ? <span className="chip err">{c.hits}</span> : <span className="muted">none yet</span>}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        )}
+      </Pane>
+      <Pane title={`Contacts (${hits.length})`} className="grow">
+        {!hits.length ? <div className="muted">Nothing has contacted a callback address yet.</div> : (
+          <table className="t">
+            <thead><tr><th>Time</th><th>Address</th><th>Request</th><th>From</th></tr></thead>
+            <tbody>{hits.map((h) => (
+              <tr key={h.id} className="click" onClick={() => setOpen(open === h.id ? null : h.id)}>
+                <td className="mono muted">{time(h.ts)}</td><td><code>{h.token}</code></td>
+                <td style={{ overflowWrap: 'anywhere' }}><code>{h.method} {h.path}</code>{open === h.id && <pre className="http">{h.headers.map(([k, v]: [string, string]) => `${k}: ${v}`).join('\n')}{h.body ? `\n\n${h.body}` : ''}</pre>}</td>
+                <td className="mono muted">{h.remote.replace('::ffff:', '')}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        )}
+      </Pane>
+    </div>
+  );
+}
 
 export function DecoderView(_p: ViewProps) {
   const [input, setInput] = useState('');

@@ -75,6 +75,8 @@ export interface EndpointView {
   requests: number;
   firstRequestId: number | null;
   leadIds: number[];
+  /** Looks like an AI feature (a chat or completion endpoint, or a streamed reply), so the assistant-specific tests apply. */
+  ai?: boolean;
 }
 export interface GraphView {
   leads: (LeadView & { endpoint: string | null })[];
@@ -133,6 +135,7 @@ export function graphOf(store: Store, scope: Scope): GraphView {
     if (endpoint) at(endpoint).leadIds.push(l.id);
     return { ...l, endpoint };
   });
+  for (const a of store.aiPaths()) { const e = byPath.get(keyOf(a, fold(endpointOf(a.path)))); if (e) e.ai = true; }
   const endpoints = [...byPath.values()].filter((e) => e.leadIds.length || exists.has(e.path)).sort((a, b) => Number(b.leadIds.length > 0) - Number(a.leadIds.length > 0) || b.seen - a.seen || a.path.localeCompare(b.path));
   return { leads, endpoints };
 }

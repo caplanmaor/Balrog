@@ -68,6 +68,9 @@ code { font-family: var(--mono); font-size: 12.5px; }
 .menu-foot { display: flex; gap: 6px; padding: 8px 4px 2px; margin-top: 4px; border-top: 1px solid var(--line); }
 .target .mono { font-size: 12px; }
 .badge { background: var(--agent); color: #fff; font-size: 10px; font-weight: 700; padding: 1px 7px; border-radius: 999px; }
+.cb-top { flex: none; }
+.cb-top .pane-body { padding: 12px 14px; gap: 10px; }
+.cb-top .pane-body p { margin: 0; }
 .gbar-right { display: flex; align-items: center; gap: 10px; }
 label.sev { display: flex; flex-direction: row; align-items: center; gap: 6px; flex: none; }
 label.sev select { min-height: 30px; }
@@ -169,6 +172,7 @@ textarea.notes { display: block; width: 100%; box-sizing: border-box; margin-top
 .chip.pin { background: var(--warn-soft); color: var(--warn); cursor: pointer; font-family: var(--mono); font-weight: 500; }
 .chip.id { font-family: var(--mono); font-weight: 500; }
 .chip.ok { background: var(--ok-soft); color: var(--ok); }
+.chip.err { background: var(--err-soft); color: var(--err); }
 .chip.warn { background: var(--warn-soft); color: var(--warn); }
 .status { font-family: var(--mono); font-weight: 500; }
 .status.ok { color: var(--ok); } .status.redir { color: var(--you); } .status.warn { color: var(--warn); } .status.err { color: var(--err); }

@@ -81,6 +81,8 @@ export class Store {
     this.db.exec('CREATE INDEX IF NOT EXISTS requests_lead ON requests(lead_id)');
     // Nothing runs across a restart: a Bulk Sender run the app was closed on is stopped, not running.
     this.db.exec("UPDATE bulk_attacks SET status = 'stopped' WHERE status = 'running'");
+    this.db.exec(`CREATE TABLE IF NOT EXISTS callbacks (token TEXT PRIMARY KEY, ts INTEGER NOT NULL, note TEXT NOT NULL, author TEXT NOT NULL, lead_id INTEGER);
+      CREATE TABLE IF NOT EXISTS callback_hits (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, token TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, remote TEXT NOT NULL, headers TEXT NOT NULL, body TEXT NOT NULL);`);
   }
   close() { this.db.close(); }
 
@@ -253,6 +255,30 @@ export class Store {
   getFinding(id: number): Finding | null {
     const r = this.db.prepare('SELECT * FROM findings WHERE id = ?').get(id);
     return r ? this.findingRow(r) : null;
+  }
+  addCallback(c: { token: string; note: string; author: string; leadId: number | null }) {
+    this.db.prepare('INSERT INTO callbacks(token, ts, note, author, lead_id) VALUES(?, ?, ?, ?, ?)').run(c.token, Date.now(), c.note, c.author, c.leadId);
+  }
+  getCallback(token: string): { token: string; ts: number; note: string; author: string } | null {
+    return (this.db.prepare('SELECT token, ts, note, author FROM callbacks WHERE token = ?').get(token) as any) ?? null;
+  }
+  listCallbacks(): { token: string; ts: number; note: string; author: string; hits: number }[] {
+    return this.db.prepare('SELECT c.token, c.ts, c.note, c.author, (SELECT count(*) FROM callback_hits h WHERE h.token = c.token) AS hits FROM callbacks c ORDER BY c.ts DESC LIMIT 200').all() as any;
+  }
+  addCallbackHit(h: { token: string; method: string; path: string; remote: string; headers: [string, string][]; body: string }) {
+    this.db.prepare('INSERT INTO callback_hits(ts, token, method, path, remote, headers, body) VALUES(?, ?, ?, ?, ?, ?, ?)').run(Date.now(), h.token, h.method, h.path, h.remote, JSON.stringify(h.headers), h.body);
+  }
+  /** Newest first. */
+  listCallbackHits(token?: string, limit = 100): { id: number; ts: number; token: string; method: string; path: string; remote: string; headers: [string, string][]; body: string }[] {
+    const rows = token
+      ? this.db.prepare('SELECT * FROM callback_hits WHERE token = ? ORDER BY id DESC LIMIT ?').all(token, limit)
+      : this.db.prepare('SELECT * FROM callback_hits ORDER BY id DESC LIMIT ?').all(limit);
+    return (rows as any[]).map((r) => ({ ...r, headers: JSON.parse(r.headers) }));
+  }
+  /** Endpoints that look like an AI feature: a streamed reply, or a POST to a path named like one. */
+  aiPaths(): { host: string; port: number; path: string }[] {
+    return this.db.prepare(`SELECT DISTINCT host, port, path FROM requests WHERE mime LIKE '%event-stream%' OR (method = 'POST' AND (
+      path LIKE '%chat%' OR path LIKE '%completion%' OR path LIKE '%assistant%' OR path LIKE '%copilot%' OR path LIKE '%/ask%' OR path LIKE '%llm%' OR path LIKE '%/ai/%' OR path LIKE '%/ai' OR path LIKE '%prompt%' OR path LIKE '%summar%')) LIMIT 500`).all() as any;
   }
   /** Labels requests as sent by a test user. A request that already has a user keeps it. */
   tagIdentity(ids: number[], name: string) {

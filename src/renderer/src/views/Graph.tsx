@@ -8,7 +8,7 @@ interface Lead {
   id: number; parentId: number | null; kind: 'area' | 'lead' | 'group'; title: string; note: string; author: string; stopReason: string | null; claim: string | null;
   endpoint: string | null; status: string; requests: number; actions: number; confirmed: number; byHand?: number; needsReview: number; lastTs: number; ts: number;
 }
-interface Endpoint { path: string; seen: number; requests: number; firstRequestId: number | null; leadIds: number[] }
+interface Endpoint { path: string; seen: number; requests: number; firstRequestId: number | null; leadIds: number[]; ai?: boolean }
 interface Graph { leads: Lead[]; endpoints: Endpoint[]; links: { a: number; b: number; note: string }[] }
 type Sel = { lead: number } | { endpoint: string } | null;
 type Filter = 'all' | 'confirmed' | 'active' | 'untested';
@@ -75,7 +75,7 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
       if (untested ? (filter !== 'all' && filter !== 'untested') || (q && !e.path.toLowerCase().includes(q)) : !mine.length) continue;
       // With more than one host on the map the endpoint carries its host: the path is the title, the host goes on the second line.
       const hostPart = e.path.startsWith('/') ? '' : e.path.slice(0, e.path.indexOf('/'));
-      out.push({ key: `e:${e.path}`, title: e.path.slice(hostPart.length), code: true, endpoint: e, ...cap(mine), sub: (hostPart ? `${hostPart} · ` : '') + (probedOnly(e) ? `Probed · ${e.requests} request${e.requests === 1 ? '' : 's'}` : untested ? 'Not tested' : (() => { const sent = all.reduce((n, l) => n + l.requests, 0); return `${all.length} lead${all.length === 1 ? '' : 's'} · ${sent} request${sent === 1 ? '' : 's'}`; })()) });
+      out.push({ key: `e:${e.path}`, title: e.path.slice(hostPart.length), code: true, endpoint: e, ...cap(mine), sub: (hostPart ? `${hostPart} · ` : '') + (e.ai ? 'AI feature · ' : '') + (probedOnly(e) ? `Probed · ${e.requests} request${e.requests === 1 ? '' : 's'}` : untested ? 'Not tested' : (() => { const sent = all.reduce((n, l) => n + l.requests, 0); return `${all.length} lead${all.length === 1 ? '' : 's'} · ${sent} request${sent === 1 ? '' : 's'}`; })()) });
     }
     // Leads nobody has tied to an endpoint yet sit under the area they were filed in.
     const loose = new Map<string, Lead[]>();

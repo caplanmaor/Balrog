@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import { isGithubUrl, sourceName } from '../core/source.js';
-import { BrowserLauncher, Engine, McpServer, Projects, Proxy, TESTER, TokenStore, findBrowser } from '../core/index.js';
+import { BrowserLauncher, Callbacks, Engine, McpServer, Projects, Proxy, TESTER, TokenStore, findBrowser } from '../core/index.js';
 import { BuiltInAgent } from './agent.js';
 import { installTlsCompat } from './tlsCompat.js';
 
@@ -30,6 +30,7 @@ async function main() {
   const proxy = new Proxy(engine, dataDir);
   const tokens = new TokenStore(dataDir);
   const mcp = new McpServer(engine, tokens);
+  const callbacks = new Callbacks(engine);
   const agent = new BuiltInAgent(engine, dataDir);
   engine.services.proxy = proxy;
   // Earlier versions kept one set of browser profiles for the one project there was.
@@ -52,6 +53,7 @@ async function main() {
 
   const startup: string[] = [];
   await listenWithFallback((p) => proxy.start(p), 8080).catch((e) => startup.push(`Proxy did not start: ${e.message}`));
+  await listenWithFallback((p) => callbacks.start(p), 8790).catch((e) => startup.push(`Callbacks did not start: ${e.message}`));
   await listenWithFallback((p) => mcp.start(p), 8765).catch((e) => startup.push(`MCP server did not start: ${e.message}`));
 
   engine.on('event', (event: { type: string; topics?: string[] }) => {
@@ -140,7 +142,7 @@ async function main() {
   else await win.loadFile(path.join(here, '../renderer/index.html'));
 
   app.on('window-all-closed', () => app.quit());
-  app.on('before-quit', () => { void proxy.stop(); void mcp.stop(); });
+  app.on('before-quit', () => { void proxy.stop(); void mcp.stop(); void callbacks.stop(); });
 }
 
 main().catch((err) => { console.error(err); app.exit(1); });

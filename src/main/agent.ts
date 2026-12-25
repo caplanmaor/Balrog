@@ -353,7 +353,7 @@ function refOf(action: string, out: { status: string; result?: any; approvalId?:
   if (out.status === 'needs_approval' && out.approvalId) return { kind: 'approval', id: out.approvalId };
   const r = out.result;
   if (!r || typeof r !== 'object') return undefined;
-  if (action === 'sender.send' && typeof r.id === 'number') return { kind: 'request', id: r.id };
+  if ((action === 'sender.send' || action === 'sender.request') && typeof r.id === 'number') return { kind: 'request', id: r.id };
   if (action.startsWith('sender.') && typeof r.id === 'number') return { kind: 'tab', id: r.id };
   return undefined;
 }

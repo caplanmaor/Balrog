@@ -81,7 +81,7 @@ export function judge(asOwner: Resp, asOther: Resp, signedOut: Resp, ownerMarker
   const sim = similarity(asOwner.body, asOther.body);
   const base = { markersFound: [] as string[], similarity: sim };
   if (!ok(asOwner)) {
-    return { ...base, verdict: 'skipped', reasons: [`The owner's own replay returned ${asOwner.status ?? 'no response'}, so there is nothing to compare. The session may have expired.`] };
+    return { ...base, verdict: 'skipped', reasons: [`The owner's own replay returned ${asOwner.status ?? 'no response'}, so there is nothing to compare. ${asOwner.status === 401 ? "The session has probably expired: sign the owner in again (access.signIn does it when a sign-in is saved)." : asOwner.status === 404 ? "The object may no longer exist." : "The owner may not be allowed this either."}`] };
   }
   const ownerText = asOwner.body.toString('utf8');
   const usable = ownerMarkers.filter((m) => m.length >= 3 && ownerText.includes(m));

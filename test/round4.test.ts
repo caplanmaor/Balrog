@@ -103,3 +103,89 @@ describe('test users an agent signed in', () => {
     expect(((await engine.dispatch(AGENT, 'project.info')).result as any).project).toEqual({ id: 'p1', name: 'Forum' });
   });
 });
+
+describe('agent tools', () => {
+  let app: http.Server, wss: any, aport = 0, logins = 0;
+  const sessions = new Map<string, number>();
+  const A = () => ({ scheme: 'http' as const, host: '127.0.0.1', port: aport });
+  const araw = (line: string, headers = '', body = '') => `${line} HTTP/1.1\nHost: 127.0.0.1:${aport}\n${headers}Connection: close\n\n${body}`;
+  const posts: string[] = [];
+  beforeAll(async () => {
+    const { WebSocketServer } = await import('ws');
+    app = http.createServer((req, res) => {
+      const u = new URL(req.url!, 'http://x');
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        const send = (code: number, text: string, headers: Record<string, string> = {}) => { res.writeHead(code, { 'content-type': 'text/html', ...headers }); res.end(text); };
+        const sid = /sid=(\w+)/.exec(req.headers.cookie ?? '')?.[1];
+        if (u.pathname === '/login') { const s = `s${++logins}`; sessions.set(s, Date.now()); return send(200, 'in', { 'set-cookie': `sid=${s}; Path=/` }); }
+        if (u.pathname === '/expire') { sessions.clear(); return send(200, 'gone'); }
+        if (u.pathname === '/note') return sid && sessions.has(sid) ? send(200, 'the note of dana: lighthouse-42') : send(401, 'sign in');
+        if (u.pathname === '/post') { posts.push(new URLSearchParams(body).get('text') ?? ''); return send(200, 'saved'); }
+        if (u.pathname === '/thread') return send(200, `<ul>${posts.map((p) => `<li>${p}</li>`).join('')}</ul>`);
+        if (u.pathname === '/go') return send(302, '', { location: u.searchParams.get('u') ?? '/' });
+        send(200, 'home');
+      });
+    });
+    wss = new WebSocketServer({ server: app, path: '/ws' });
+    wss.on('connection', (sock: any) => { sock.send('hello'); sock.on('message', (m: Buffer) => sock.send(`echo ${m.toString()}`)); });
+    await new Promise<void>((r) => app.listen(0, '127.0.0.1', r));
+    aport = (app.address() as { port: number }).port;
+    await engine.dispatch(TESTER, 'scope.set', { include: [{ host: '127.0.0.1', port }, { host: '127.0.0.1', port: aport }], exclude: [] });
+  });
+  afterAll(async () => { wss.close(); app.closeAllConnections(); await new Promise((r) => app.close(r)); });
+  const once = async (line: string, extra: Record<string, unknown> = {}, body = '', headers = '') =>
+    engine.dispatch(AGENT, 'sender.request', { target: A(), raw: araw(line, headers, body), ...extra }, { reason: 'test' });
+
+  it('sends in one call, and as a test user', async () => {
+    const login = (await once('POST /login')).result as any;
+    expect(login.status).toBe(200);
+    const mine = (await once('GET /note', {}, '', `Cookie: sid=s${logins}\n`)).result as any;
+    await engine.dispatch(AGENT, 'access.adoptSession', { name: 'dana', requestId: mine.id, markers: ['lighthouse-42'] }, { reason: 'dana' });
+    const as = await once('GET /note', { as: 'dana' });
+    expect((as.result as any).status).toBe(200);
+    expect(engine.store.getRequest((as.result as any).id)!.identity).toBe('dana');
+    await engine.dispatch(AGENT, 'access.saveSignIn', { name: 'dana', requestIds: [login.id] }, { reason: 'dana' });
+  });
+  it('signs a user in again when the session has run out', async () => {
+    await once('GET /expire');
+    expect(((await once('GET /note', { as: 'dana' })).result as any).status).toBe(401);
+    const again = await engine.dispatch(AGENT, 'access.signIn', { name: 'dana' }, { reason: 'expired' });
+    expect(again.status).toBe('ok');
+    expect(JSON.stringify(again.result)).not.toMatch(/sid=s\d/);
+    expect(((await once('GET /note', { as: 'dana' })).result as any).status).toBe(200);
+  });
+  it('the two-user check signs in again on its own', async () => {
+    const note = (await once('GET /note', { as: 'dana' })).result as any;
+    const other = (await once('GET /note', {}, '', 'Cookie: sid=nobody\n')).result as any;
+    await engine.dispatch(AGENT, 'access.adoptSession', { name: 'eve', requestId: other.id }, { reason: 'eve' });
+    await once('GET /expire');
+    const out = (await engine.dispatch(AGENT, 'access.run', { requestIds: [note.id], owner: 'dana', other: 'eve' }, { reason: 'check' })).result as any;
+    expect(out.signedInAgain).toMatch(/dana was signed in again/);
+    expect(out.results[0].verdict).toBe('enforced');
+  });
+  it('talks over a WebSocket and records it', async () => {
+    const out = await engine.dispatch(AGENT, 'websocket.exchange', { target: A(), path: '/ws', send: ['ping'], listenMs: 400 }, { reason: 'ws' });
+    const r = out.result as any;
+    expect(r.connected).toBe(true);
+    expect(r.messages.map((m: any) => `${m.direction} ${m.text}`)).toEqual(['sent ping', 'received hello', 'received echo ping']);
+    expect(engine.store.getRequest(r.requestId)!.status).toBe(101);
+    const blocked = await engine.dispatch(AGENT, 'websocket.exchange', { target: { scheme: 'http', host: '127.0.0.1', port: 9 }, path: '/ws' }, { reason: 'ws' });
+    expect(blocked.status).toBe('blocked');
+  });
+  it('proves stored input from the request that saved it and the page that shows it', async () => {
+    const save = (await once('POST /post', {}, 'text=%3Cscript%3Ealert(7)%3C%2Fscript%3E', 'Content-Type: application/x-www-form-urlencoded\n')).result as any;
+    const show = (await once('GET /thread')).result as any;
+    const out = await engine.dispatch(AGENT, 'findings.proveStored', { storeRequestId: save.id, showRequestId: show.id }, { reason: 'prove' });
+    expect(out.message).toBeUndefined();
+    expect((out.result as any).kind).toBe('stored');
+    expect((await engine.dispatch(AGENT, 'findings.proveStored', { storeRequestId: save.id, showRequestId: save.id }, { reason: 'prove' })).status).toBe('blocked');
+  });
+  it('proves an open redirect, and not a redirect that stays on the site', async () => {
+    const away = (await once('GET /go?u=https://evil.example/x')).result as any;
+    expect((await engine.dispatch(AGENT, 'findings.proveRedirect', { requestId: away.id }, { reason: 'prove' })).status).toBe('ok');
+    const home = (await once('GET /go?u=/thread')).result as any;
+    expect((await engine.dispatch(AGENT, 'findings.proveRedirect', { requestId: home.id }, { reason: 'prove' })).status).toBe('blocked');
+  });
+});

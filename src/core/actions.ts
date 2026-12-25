@@ -8,6 +8,7 @@ import { changedFields, fieldsOf, headText, looksText, parseRequest, prepareRaw,
 import { inScope, SAFE_METHODS } from './scope.js';
 import { endpointOf } from './leads.js';
 import { authHeadersOf, buildReplay, findObjectIds, judge, type Verdict } from './accessTester.js';
+import { signInUser } from './actions3.js';
 import { makeJwt, DECODER_OPS, diffLines, peel, transform } from './decoder.js';
 
 const targetSchema = z.object({ scheme: z.enum(['http', 'https']), host: z.string().min(1), port: z.number().int().min(1).max(65535) });
@@ -474,10 +475,10 @@ export function registerActions(e: Engine) {
     description: 'Replay each request three ways: as the owner, as the other user and signed out. Fixed rules compare the responses. A finding is confirmed only when the other user receives data holding one of the owner\'s markers. Read requests only, unless includeUnsafe is set.',
     targets: (e, p, agent) => replayable(e, p, agent).flatMap((r) => { const t = { url: urlOfRecord(r), method: r.method }; return [t, t, t]; }),
     run: async (e, p, actor, reason, ctx) => {
-      const ids = e.identities;
-      const owner = ids[p.owner], other = ids[p.other];
+      let owner = e.identities[p.owner], other = e.identities[p.other];
       if (!owner) throw new Error(`No test user "${p.owner}"`);
       if (!other) throw new Error(`No test user "${p.other}"`);
+      const signedInAgain: string[] = [];
       const results: { requestId: number; method: string; url: string; verdict: Verdict; reasons: string[]; sends: Record<string, number>; findingId?: number }[] = [];
       const records = replayable(e, p, actor.kind === 'agent');
       const leftForLimit = replayable(e, p).length - records.length;
@@ -493,8 +494,18 @@ export function registerActions(e: Engine) {
         const ownerAuth = owner.auth[hostKey(rec)] ?? owner.auth[rec.host] ?? authHeadersOf(rec.reqHeaders);
         const go = (auth: Record<string, string> | null, identity: string) =>
           e.send(actor, { target, bytes: buildReplay(rec, auth), source: 'access', reason: reason ?? 'Access Tester replay', identity, leadId: ctx.leadId });
-        const a = await go(ownerAuth, p.owner);
-        const b = await go(otherAuth, p.other);
+        let a = await go(ownerAuth, p.owner);
+        // The owner being refused usually means the session ran out. With a saved sign-in, sign both in again once and carry on.
+        if (a.response.status === 401 && !signedInAgain.length && owner.signIn) {
+          for (const name of [p.owner, p.other]) {
+            if (!e.identities[name]?.signIn) continue;
+            await signInUser(e, actor, name, reason, ctx.leadId);
+            signedInAgain.push(name);
+          }
+          owner = e.identities[p.owner]; other = e.identities[p.other];
+          a = await go(owner.auth[hostKey(rec)] ?? owner.auth[rec.host] ?? ownerAuth, p.owner);
+        }
+        const b = await go(signedInAgain.includes(p.other) ? other.auth[hostKey(rec)] ?? otherAuth : otherAuth, p.other);
         const anon = await go(null, 'signed out');
         const j = judge(a.response, b.response, anon.response, owner.markers);
         const sends = { owner: a.id, other: b.id, signedOut: anon.id };
@@ -524,7 +535,7 @@ export function registerActions(e: Engine) {
       e.changed('findings', 'access');
       const count = (v: Verdict) => results.filter((r) => r.verdict === v).length;
       return {
-        result: { results, skippedUnsafe: skipped, ...(leftForLimit ? { notReplayed: `${leftForLimit} left out: the request limit has room for ${records.length} of them (three sends each).` } : {}) },
+        result: { results, skippedUnsafe: skipped, ...(signedInAgain.length ? { signedInAgain: `The session had expired, so ${signedInAgain.join(" and ")} ${signedInAgain.length === 1 ? "was" : "were"} signed in again first.` } : {}), ...(leftForLimit ? { notReplayed: `${leftForLimit} left out: the request limit has room for ${records.length} of them (three sends each).` } : {}) },
         detail: `${results.length} replayed: ${count('confirmed')} confirmed, ${count('needs_review')} need review, ${count('enforced')} enforced, ${count('public')} public, ${count('skipped')} skipped`,
       };
     },

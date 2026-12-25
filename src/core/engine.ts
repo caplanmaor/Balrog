@@ -11,6 +11,7 @@ import {
 } from './types.js';
 import { registerActions } from './actions.js';
 import { registerMoreActions } from './actions2.js';
+import { registerAgentTools } from './actions3.js';
 
 export type Effect = 'read' | 'draft' | 'setting' | 'network' | 'control';
 
@@ -64,6 +65,7 @@ export class Engine extends EventEmitter {
     this.redactor = new Redactor(this.store);
     registerActions(this);
     registerMoreActions(this);
+    registerAgentTools(this);
   }
 
   /** Closes the open project and opens another. Work in flight is stopped first; nothing carries over. */
@@ -106,6 +108,8 @@ export class Engine extends EventEmitter {
     const out = new Set<string>();
     for (const m of `${text}\n${decoded}`.matchAll(/\bhttps?:\/\/(?:[^\s\/@"'<>]*@)?(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::(\d+))?/gi)) {
       const url = m[0].replace(/^(https?:\/\/)[^\/]*@/i, '$1');
+      // Names reserved for examples and tests lead nowhere real, so they are free to use as a stand-in for "another site".
+      if (/(^|\.)(example\.(com|org|net)|example|test|invalid)$/i.test(m[1])) continue;
       if (!inScope(scope, url)) out.add(`${m[1]}${m[2] ? `:${m[2]}` : ''}`);
     }
     return [...out];
@@ -210,7 +214,7 @@ export class Engine extends EventEmitter {
     return made?.leadId && this.store.getLead(made.leadId) ? made.leadId : null;
   }
 
-  async send(actor: Actor, req: { target: Target; bytes: Buffer; source: Source; reason?: string | null; identity?: string | null; timeoutMs?: number; leadId?: number | null }):
+  async send(actor: Actor, req: { target: Target; bytes: Buffer; source: Source; reason?: string | null; identity?: string | null; timeoutMs?: number; leadId?: number | null; exchange?: () => Promise<RawResponse> }):
     Promise<{ id: number; response: RawResponse }> {
     const parsed = parseRequest(req.bytes);
     const url = urlOf(req.target, parsed.target);
@@ -229,7 +233,7 @@ export class Engine extends EventEmitter {
       source: req.source, author: actorLabel(actor), reason: req.reason, identity: req.identity ?? this.identityOf(req.target, parsed.headers), leadId: req.leadId, method: parsed.method || '?', target: req.target,
       path: parsed.target, reqHeaders: parsed.headers, reqBody: parsed.body, rawRequest: req.bytes,
     });
-    const response = await sendRaw(req.target, req.bytes, { timeoutMs: req.timeoutMs });
+    const response = req.exchange ? await req.exchange() : await sendRaw(req.target, req.bytes, { timeoutMs: req.timeoutMs });
     if (response.tlsError) this.noteCertificate(`${req.target.host}:${req.target.port}`, response.tlsError);
     this.store.setResponse(id, { status: response.status, respHeaders: response.headers, respBody: response.body, durationMs: response.durationMs, error: response.error });
     this.changed('traffic', 'task');

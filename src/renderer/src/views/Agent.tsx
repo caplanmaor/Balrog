@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { act, actionLabel, addSource, allowTargets, app, isAgent, reposIn, targetsIn, time, toast, useLive, type Nav } from '../api';
 import type { ViewProps } from '../App';
-import { Author } from './shared';
-import { ResearchMap } from './Graph';
+import { Author, RefChip } from './shared';
+import { ResearchMap, countsOf, type Filter } from './Graph';
+import { Icon, IconButton } from '../icons';
+
+const stored = (k: string, d: number) => { const v = Number(localStorage.getItem(k)); return Number.isFinite(v) && v > 0 ? v : d; };
 
 const REF = /\b(request|req|tab|finding|lead|attack)\s+#?(\d+)\b/gi;
 const SAFE = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -63,17 +66,32 @@ function describe(s: Step) {
   const asks = s.actions.some((a) => a.action.status === 'needs_approval');
   const title = s.text ? headline(s.text) : s.actions[0]?.action.reason ? headline(s.actions[0].action.reason) + (s.actions.length > 1 ? ` (+${s.actions.length - 1} more)` : '') : `${s.actions.length} action${s.actions.length === 1 ? '' : 's'}: ${[...new Set(s.actions.map((a) => actionLabel(a.action.name)))].slice(0, 3).join(', ')}`;
   const meta = sent.length ? `req ${Math.min(...sent)}${sent.length > 1 ? `\u2013${Math.max(...sent)}` : ''}` : time(s.ts).slice(0, 5);
-  const dot = s.who === 'You' ? 'var(--accent)' : s.who === 'Balrog' ? 'var(--faint)' : bad ? 'var(--err-dot)' : asks ? 'var(--warn-dot)' : sent.length ? 'var(--ok-dot)' : '#B9A6EA';
+  const dot = s.who === 'You' ? 'var(--you)' : s.who === 'Balrog' ? 'var(--faint)' : bad ? 'var(--err-dot)' : asks ? 'var(--warn-dot)' : sent.length ? 'var(--ok-dot)' : 'var(--agent)';
   const leadId: number | undefined = s.actions.find((a) => a.action.leadId)?.action.leadId ?? (s.text.match(/\blead\s+#?(\d+)/i) ? Number(s.text.match(/\blead\s+#?(\d+)/i)![1]) : undefined);
   return { title, meta, dot, leadId };
 }
 
-export function AgentView({ go }: ViewProps) {
+export function AgentView({ go, nav }: ViewProps) {
   const [chat] = useLive<ChatItem[]>(() => app('agent.chat'), ['chat']);
   const [settings] = useLive<any>(() => app('agent.settings'), ['chat', 'settings']);
   const [task] = useLive<any>(() => act('task.get'), ['task']);
   const [text, setText] = useState('');
-  const [focus, setFocus] = useState<number | null>(null);
+  const [focus, setFocus] = useState<number | null>(nav.leadId ?? null);
+  useEffect(() => { if (nav.leadId) setFocus(nav.leadId); }, [nav.leadId]);
+  const [filter, setFilter] = useState<Filter>('all');
+  // The agent column can be dragged wider or narrower, or folded away. Both are remembered.
+  const [width, setWidth] = useState(() => stored('balrog.agentWidth', 420));
+  const [shut, setShut] = useState(() => localStorage.getItem('balrog.agentShut') === '1');
+  const fold = (v: boolean) => { setShut(v); localStorage.setItem('balrog.agentShut', v ? '1' : '0'); };
+  const drag = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const from = e.clientX, start = width;
+    let w = start;
+    const move = (m: PointerEvent) => { w = Math.max(320, Math.min(720, start + m.clientX - from)); setWidth(w); };
+    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); document.body.classList.remove('dragging'); localStorage.setItem('balrog.agentWidth', String(w)); };
+    document.body.classList.add('dragging');
+    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+  };
   const [open, setOpen] = useState<Record<number, boolean>>({});
   const [waiting, setWaiting] = useState(0);
   const end = useRef<HTMLDivElement>(null);
@@ -84,16 +102,7 @@ export function AgentView({ go }: ViewProps) {
   // The agent's latest closing message is its conclusion so far. Until it has finished a turn, there is none.
   // The headline of the panel is counted from the map, not taken from the agent's wording.
   const [graph] = useLive<any>(() => act('leads.graph'), ['leads', 'traffic', 'findings', 'scope']);
-  const tally = (() => {
-    const ls: any[] = (graph?.leads ?? []).filter((l: any) => l.kind === 'lead' || l.requests > 0 || l.endpoint || l.claim);
-    const n = (k: number, one: string, many = `${one}s`) => (k ? `${k} ${k === 1 ? one : many}` : '');
-    const confirmed = ls.filter((l) => l.status === 'confirmed').length;
-    const evidence = ls.filter((l) => l.claim && l.status !== 'confirmed' && l.stopReason === null).length;
-    const dead = ls.filter((l) => l.status === 'dead_end').length;
-    const untested = (graph?.endpoints ?? []).filter((e: any) => !e.leadIds.length && !e.requests).length;
-    const parts = [confirmed ? `${confirmed} confirmed` : '', evidence ? `${evidence} with evidence, not proven` : '', n(dead, 'dead end'), n(untested, 'endpoint untested', 'endpoints untested')].filter(Boolean);
-    return ls.length && parts.length ? parts.join(' \u00b7 ') : null;
-  })();
+  const counts = countsOf(graph);
   const conclusion = [...steps].reverse().find((s) => s.who === 'Agent' && s.text && !s.actions.length);
   const lastKey = steps.at(-1)?.key;
 
@@ -113,7 +122,7 @@ export function AgentView({ go }: ViewProps) {
         if (kind === 'lead') setFocus(id);
         else go(kind.startsWith('req') ? { tool: 'traffic', requestId: id } : kind === 'attack' ? { tool: 'bulk', tabId: id } : kind === 'tab' ? { tool: 'sender', tabId: id } : { tool: 'access', findingId: id });
       };
-      out.push(<a key={`${salt}-${m.index}`} className="ref" onClick={openIt}>{m[0]}</a>);
+      out.push(<RefChip key={`${salt}-${m.index}`} kind={kind} label={`${kind.startsWith('req') ? 'Request' : kind[0].toUpperCase() + kind.slice(1)} ${id}`} onClick={openIt} />);
       last = m.index! + m[0].length;
     }
     out.push(body.slice(last));
@@ -147,29 +156,43 @@ export function AgentView({ go }: ViewProps) {
   };
   const openRef = (ref: any) => go(ref.kind === 'request' ? { tool: 'traffic', requestId: ref.id } : ref.kind === 'tab' ? { tool: 'sender', tabId: ref.id } : { tool: 'access', findingId: ref.id });
 
-  const state = settings?.running ? ['working', 'Working'] : task?.takenOver ? ['waiting', 'Paused: you took over'] : waiting ? ['waiting', 'Waiting for you'] : ['', 'Idle'];
+  const state = settings?.running ? ['working', 'Working'] : task?.takenOver ? ['waiting', 'Paused'] : waiting ? ['waiting', 'Waiting for you'] : ['idle', 'Idle'];
+  const TILES: [Filter, string][] = [['confirmed', 'Confirmed'], ['active', 'Open'], ['dead', 'Dead ends'], ['untested', 'Untested']];
+  const who = (w: string) => (w === 'You' ? 'user' : w === 'Balrog' ? 's-untested' : 'agent');
 
   return (
     <div className="research">
-      <section className="agent-col" aria-label="Agent">
+      {shut ? (
+        <section className="agent-col shut" aria-label="Agent">
+          <IconButton icon="panel" label="Show the agent" onClick={() => fold(false)} />
+          <span className={`adot ${state[0]}${settings?.running ? ' pulse' : ''}`} title={`Agent: ${state[1]}`} />
+        </section>
+      ) : (
+      <section className="agent-col" aria-label="Agent" style={{ width }}>
         <div className="agent-head">
           <div>
             <h2>Agent</h2>
-            <span className={`pill ${state[0]}`}>{state[0] && <span className={`pdot ${settings?.running ? 'pulse' : ''}`} aria-hidden="true" />}{state[1]}</span>
+            <span className={`pill ${state[0]}`}><span className={`pdot ${settings?.running ? 'pulse' : ''}`} aria-hidden="true" />{state[1]}</span>
           </div>
           <div>
-            <a className="mono muted" title="Change the model in Settings" style={{ cursor: 'pointer', textDecoration: 'none' }} onClick={() => go({ tool: 'settings' })}>{settings?.model}</a>
             {settings?.running
-              ? <button className="btn" onClick={() => app('agent.stop')}>Stop</button>
-              : !!chat?.length && <button className="btn ghost" title="Forget this conversation. Leads, requests and findings stay." onClick={() => { if (window.confirm('Clear the conversation with the agent? Leads, requests and findings stay.')) void app('agent.clear'); }}>Clear</button>}
+              ? <button className="btn small" onClick={() => app('agent.stop')}><Icon name="stop" size={13} />Stop</button>
+              : !!chat?.length && <IconButton icon="remove" label="Clear the conversation. Leads, requests and findings stay." onClick={() => { if (window.confirm('Clear the conversation with the agent? Leads, requests and findings stay.')) void app('agent.clear'); }} />}
+            <IconButton icon="panel" label="Hide the agent" onClick={() => fold(true)} />
           </div>
         </div>
 
-        {conclusion && (
+        {counts.all > 0 && (
           <div className="sofar">
-            <div className="small muted">So far</div>
-            <div className="lead">{tally ?? headline(conclusion.text)}</div>
-            {tally && <div className="small muted" style={{ marginTop: 4 }}>{headline(conclusion.text)}</div>}
+            <div className="tiles" role="group" aria-label="Research summary">
+              {TILES.map(([f, label]) => (
+                <button key={f} className={`tile${filter === f ? ' on' : ''}${counts[f] ? '' : ' zero'}`} aria-pressed={filter === f} title={`Show ${label.toLowerCase()} on the map`} onClick={() => setFilter(filter === f ? 'all' : f)}>
+                  <span className="tn">{counts[f]}</span>
+                  <span className="tl">{label}</span>
+                </button>
+              ))}
+            </div>
+            {conclusion && <div className="sofar-line" title={headline(conclusion.text)}>{headline(conclusion.text)}</div>}
           </div>
         )}
 
@@ -187,7 +210,7 @@ export function AgentView({ go }: ViewProps) {
               <p>You can correct it at any time, or stop it with Take over (F9).</p>
               {settings && !settings.hasKey && <p><a className="ref" onClick={() => go({ tool: 'settings' })}>Add a model key</a> to use it. Every tool works without one.</p>}
             </div>
-          ) : <div className="label">Steps</div>}
+          ) : null}
           {steps.map((s) => {
             const d = describe(s);
             const isOpen = open[s.key] ?? (s.key === lastKey || s.key === conclusion?.key);
@@ -195,11 +218,11 @@ export function AgentView({ go }: ViewProps) {
             return (
               <div key={s.key} className="srow-wrap" data-lead={d.leadId}>
                 <button className="srow" aria-expanded={isOpen} onClick={() => setOpen({ ...open, [s.key]: !isOpen })}>
-                  <span className="sdot" aria-hidden="true" style={{ background: d.dot }} />
+                  <span className={`sico ${who(s.who)}`} aria-hidden="true" style={{ color: d.dot }}><Icon name={who(s.who)} size={13} /></span>
                   {isOpen && s.text
                     ? <span className="stitle open" onClick={(e) => { if ((e.target as HTMLElement).closest('a')) e.stopPropagation(); }}>{linked(firstLine(s.text).replace(/[:.]$/, ''))}</span>
                     : <span className="stitle">{d.title}</span>}
-                  <span className="who" style={{ color: s.who === 'You' ? 'var(--you)' : s.who === 'Balrog' ? 'var(--muted)' : 'var(--agent)' }} title={s.who === 'Agent' || s.who === 'You' || s.who === 'Balrog' ? undefined : `${s.who}, an agent connected from outside`}>{s.who}</span>
+                  {s.who !== 'Agent' && <span className="who" title={s.who === 'You' || s.who === 'Balrog' ? undefined : `${s.who}, an agent connected from outside`}>{s.who}</span>}
                   <span className="meta mono">{d.meta}</span>
                 </button>
                 {isOpen && (
@@ -209,16 +232,16 @@ export function AgentView({ go }: ViewProps) {
                       <div key={a.id} className={`sact ${a.action.status}`}>
                         <span className="alabel" title={a.action.name}>{actionLabel(a.action.name)}</span>{a.action.reason ? ` ${a.action.reason}` : ''}
                         {a.action.status !== 'ok' && <span className="outcome"> {a.action.status.replace('_', ' ')}{a.text ? `: ${a.text}` : ''}</span>}
-                        {a.action.ref && a.action.ref.kind !== 'approval' && <> <a className="ref" onClick={() => openRef(a.action.ref)}>open {a.action.ref.kind} {a.action.ref.id}</a></>}
+                        {a.action.ref && a.action.ref.kind !== 'approval' && <> <RefChip kind={a.action.ref.kind} label={`${a.action.ref.kind[0].toUpperCase()}${a.action.ref.kind.slice(1)} ${a.action.ref.id}`} onClick={() => openRef(a.action.ref)} /></>}
                       </div>
                     ))}
-                    {d.leadId !== undefined && <button className="btn small" style={{ color: 'var(--accent-ink)' }} onClick={() => setFocus(d.leadId!)}>Show in graph</button>}
+                    {d.leadId !== undefined && <button className="btn ghost small" onClick={() => { setFilter('all'); setFocus(d.leadId!); }}><Icon name="sitemap" size={13} />Show in graph</button>}
                   </div>
                 )}
               </div>
             );
           })}
-          {settings?.running && <div className="srow-wrap"><div className="srow"><span className="sdot pulse" style={{ background: 'var(--agent)' }} /><span className="stitle muted">{settings.activity || 'Working'}...</span></div></div>}
+          {settings?.running && <div className="srow-wrap"><div className="srow"><span className="sico agent pulse"><Icon name="agent" size={13} /></span><span className="stitle muted">{settings.activity || 'Working'}...</span></div></div>}
           <div ref={end} />
         </div>
 
@@ -231,7 +254,7 @@ export function AgentView({ go }: ViewProps) {
                 {ask.repos.length > 0 && <>{ask.targets.length ? `${ask.repos.map((r) => r.replace('https://github.com/', '')).join(', ')} will be cloned too. ` : ''}The agent can read the code. It cannot change it or run it.</>}
               </div>
               <div className="btns">
-                <button className="btn primary big" disabled={cloning} onClick={() => void allow()}>{cloning ? 'Cloning\u2026' : ask.targets.length ? 'Yes, add to scope and start' : 'Clone and start'}</button>
+                <button className="btn primary" disabled={cloning} onClick={() => void allow()}>{cloning ? 'Cloning\u2026' : ask.targets.length ? 'Yes, add to scope and start' : 'Clone and start'}</button>
                 <button className="btn" onClick={() => { say(ask.text); setAsk(null); }}>Send without adding</button>
                 <button className="btn ghost" onClick={() => { setText(ask.text); setAsk(null); }}>Cancel</button>
               </div>
@@ -240,13 +263,18 @@ export function AgentView({ go }: ViewProps) {
           <Waiting go={go} running={!!settings?.running} auto={(task?.mode ?? 'auto') === 'auto'} onCount={setWaiting} />
           <div className="composer">
             <label htmlFor="goal" className="sr">Message the agent</label>
-            <textarea id="goal" rows={1} value={text} placeholder={chat?.length ? 'Goal, question or correction' : codeOnly ? 'What should it look for in the code?' : 'What should it test? Add the URL and test accounts'} onChange={(e) => setText(e.target.value)}
+            <textarea id="goal" rows={2} value={text} placeholder={chat?.length ? 'Goal, question or correction' : codeOnly ? 'What should it look for in the code?' : 'What should it test? Add the URL and test accounts'} onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); } }} />
-            <button className="btn dark" disabled={!text.trim()} onClick={() => void send()}>Send</button>
+            <div className="composer-foot">
+              <button className="model" title="The model the agent uses. Change it in Settings." onClick={() => go({ tool: 'settings' })}><Icon name="agent" size={12} /><span>{settings?.model ?? 'No model'}</span><Icon name="down" size={12} /></button>
+              <button className="btn primary small send" disabled={!text.trim()} onClick={() => void send()}>Send<Icon name="enter" size={13} /></button>
+            </div>
           </div>
         </div>
+        <div className="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the agent panel" onPointerDown={drag} onDoubleClick={() => { setWidth(420); localStorage.setItem('balrog.agentWidth', '420'); }} />
       </section>
-      <ResearchMap go={go} focus={focus} onFocus={setFocus} say={say} />
+      )}
+      <ResearchMap go={go} focus={focus} onFocus={setFocus} say={say} filter={filter} setFilter={setFilter} />
     </div>
   );
 }
@@ -290,8 +318,8 @@ function Waiting({ go, running, auto, onCount }: { go: (n: Nav) => void; running
             <br /><span className="warn-text">Why it asks: {a.why}.</span>
           </div>
           <div className="btns">
-            <button className="btn primary big" onClick={() => act('approvals.decide', { id: a.id, approve: true }).catch(() => {})}>Approve</button>
-            <button className="btn ghost big" onClick={() => act('approvals.decide', { id: a.id, approve: false }).catch(() => {})}>Deny</button>
+            <button className="btn primary" onClick={() => act('approvals.decide', { id: a.id, approve: true }).catch(() => {})}>Approve</button>
+            <button className="btn ghost" onClick={() => act('approvals.decide', { id: a.id, approve: false }).catch(() => {})}>Deny</button>
           </div>
         </div>
       ))}
@@ -319,10 +347,10 @@ function Waiting({ go, running, auto, onCount }: { go: (n: Nav) => void; running
             <div className="what">{d.kind === 'attack' ? 'Bulk Sender' : 'Request Sender'}: {n} request{n === 1 ? '' : 's'} to <code>{path}</code> on {d.item.target.host}</div>
             <div className="btns">
               {inScope === false
-                ? <button className="btn big" onClick={() => go({ tool: 'settings' })}>Not in scope: open Targets and scope</button>
-                : <button className="btn primary big" disabled={!n} onClick={sendIt}>Send {n} request{n === 1 ? '' : 's'}</button>}
-              <button className="btn big" onClick={() => go({ tool: d.kind === 'attack' ? 'bulk' : 'sender', tabId: d.id })}>Edit</button>
-              <button className="btn ghost big" onClick={() => act(d.kind === 'attack' ? 'bulk.remove' : 'sender.closeTab', { id: d.id }).catch(() => {})}>Discard</button>
+                ? <button className="btn" onClick={() => go({ tool: 'settings' })}>Not in scope: open Targets and scope</button>
+                : <button className="btn primary" disabled={!n} onClick={sendIt}>Send {n} request{n === 1 ? '' : 's'}</button>}
+              <button className="btn" onClick={() => go({ tool: d.kind === 'attack' ? 'bulk' : 'sender', tabId: d.id })}>Edit</button>
+              <button className="btn ghost" onClick={() => act(d.kind === 'attack' ? 'bulk.remove' : 'sender.closeTab', { id: d.id }).catch(() => {})}>Discard</button>
             </div>
           </div>
         );

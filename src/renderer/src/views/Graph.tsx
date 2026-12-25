@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { act, isAgent, useLive, type Nav } from '../api';
-import { Status, Verdict } from './shared';
-import { exportReport } from './Access';
+import { Severity, Status, Verdict, severityOf } from './shared';
+import { exportReport } from './Findings';
 import { Icon, IconButton } from '../icons';
 
 interface Lead {
@@ -11,19 +11,20 @@ interface Lead {
 interface Endpoint { path: string; seen: number; requests: number; firstRequestId: number | null; leadIds: number[]; ai?: boolean }
 interface Graph { leads: Lead[]; endpoints: Endpoint[]; links: { a: number; b: number; note: string }[] }
 type Sel = { lead: number } | { endpoint: string } | null;
-type Filter = 'all' | 'confirmed' | 'active' | 'untested';
+export type Filter = 'all' | 'confirmed' | 'active' | 'dead' | 'untested';
+export const FILTERS: [Filter, string][] = [['all', 'All'], ['confirmed', 'Confirmed'], ['active', 'Open'], ['dead', 'Dead ends'], ['untested', 'Untested']];
 
-/** How a lead reads on the map. "Evidence" is the author's claim about requests that ran; only a finding confirms. */
-function look(l: Lead): { cls: string; label: string; chip: string } {
+/** How a lead reads on the map: an icon for how far it got, and a few words. "Evidence" is the author's claim about requests that ran; only a finding confirms. */
+function look(l: Lead): { cls: string; label: string; chip: string; icon: string } {
   switch (l.status) {
-    case 'confirmed': return l.byHand && l.byHand === l.confirmed ? { cls: 'byhand', label: 'Confirmed by you', chip: 'Confirmed by you' } : { cls: 'confirmed', label: 'Confirmed · proof attached', chip: 'Confirmed' };
-    case 'needs_review': return { cls: 'needs_review', label: 'Needs your review', chip: 'Needs review' };
-    case 'active': return !l.requests ? { cls: 'prepared', label: 'Prepared · not sent', chip: 'Prepared, not sent' } : { cls: l.claim ? 'evidence' : 'active', label: l.claim ? 'Testing · evidence found' : 'Testing now', chip: l.claim ? 'Evidence found, not proven' : 'Testing now' };
-    case 'tested': return l.claim ? { cls: 'evidence', label: 'Evidence found · not proven', chip: 'Evidence found, not proven' } : { cls: 'tested', label: 'Tested · nothing found', chip: 'Tested, nothing found' };
-    case 'prepared': return { cls: 'prepared', label: 'Prepared · not sent', chip: 'Prepared, not sent' };
-    case 'dead_end': return { cls: 'dead_end', label: 'Dead end · stopped', chip: 'Dead end' };
-    case 'dropped': return { cls: 'dropped', label: 'Dropped untested', chip: 'Dropped untested' };
-    default: return { cls: 'idea', label: 'Not tested', chip: 'Not tested' };
+    case 'confirmed': return l.byHand && l.byHand === l.confirmed ? { cls: 'byhand', label: 'Confirmed by you', chip: 'Confirmed by you', icon: 's-confirmed' } : { cls: 'confirmed', label: 'Confirmed', chip: 'Confirmed', icon: 's-confirmed' };
+    case 'needs_review': return { cls: 'needs_review', label: 'Needs your review', chip: 'Needs review', icon: 's-review' };
+    case 'active': return !l.requests ? { cls: 'prepared', label: 'Prepared, not sent', chip: 'Prepared, not sent', icon: 's-untested' } : { cls: l.claim ? 'evidence' : 'active', label: l.claim ? 'Testing, evidence found' : 'Testing now', chip: l.claim ? 'Evidence found, not proven' : 'Testing now', icon: 's-testing' };
+    case 'tested': return l.claim ? { cls: 'evidence', label: 'Evidence, not proven', chip: 'Evidence found, not proven', icon: 's-evidence' } : { cls: 'tested', label: 'Nothing found', chip: 'Tested, nothing found', icon: 's-dropped' };
+    case 'prepared': return { cls: 'prepared', label: 'Prepared, not sent', chip: 'Prepared, not sent', icon: 's-untested' };
+    case 'dead_end': return { cls: 'dead_end', label: 'Dead end', chip: 'Dead end', icon: 's-dead' };
+    case 'dropped': return { cls: 'dropped', label: 'Dropped untested', chip: 'Dropped untested', icon: 's-dropped' };
+    default: return { cls: 'idea', label: 'Not tested', chip: 'Not tested', icon: 's-untested' };
   }
 }
 const clip = (t: string) => (t.length > 150 ? `${t.slice(0, 148)}\u2026` : t);
@@ -34,34 +35,57 @@ const MAX = 5;
 
 interface Branch { key: string; title: string; code: boolean; sub: string; endpoint: Endpoint | null; leads: Lead[]; hidden: number; more?: number }
 
-const ROOT = { w: 168, h: 64 }, B = { x: 248, w: 200, h: 56 }, L = { x: 528, w: 248, h: 56 }, PITCH = 80;
+const ROOT = { w: 184, h: 52 }, B = { x: 248, w: 224, h: 48 }, L = { x: 536, w: 280, h: 48 }, PITCH = 62;
+const SEV_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+const curve = (x1: number, y1: number, x2: number, y2: number) => `M ${x1} ${y1} C ${(x1 + x2) / 2} ${y1}, ${(x1 + x2) / 2} ${y2}, ${x2} ${y2}`;
+const passes = (f: Filter, status: string) => f === 'all' || (f === 'confirmed' ? status === 'confirmed' : f === 'active' ? OPEN.has(status) : f === 'dead' ? status === 'dead_end' : UNTESTED.has(status));
 
-export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void; focus: number | null; onFocus: (id: number | null) => void; say: (text: string) => void }) {
+/** The leads worth showing: real leads, and areas that already have work on them. */
+export const shownLeads = (g?: Graph) => (g?.leads ?? []).filter((l) => l.kind === 'lead' || l.requests > 0 || !!l.endpoint || !!l.claim);
+/** How many leads and endpoints fall under each filter. The agent panel's summary and the filter chips both read this. */
+export function countsOf(g?: Graph): Record<Filter, number> {
+  const leads = shownLeads(g);
+  return {
+    all: leads.length + (g?.endpoints ?? []).filter((e) => !e.leadIds.length).length,
+    confirmed: leads.filter((l) => l.status === 'confirmed').length,
+    active: leads.filter((l) => OPEN.has(l.status)).length,
+    dead: leads.filter((l) => l.status === 'dead_end').length,
+    untested: (g?.endpoints ?? []).filter((e) => !e.leadIds.length && !e.requests).length + leads.filter((l) => UNTESTED.has(l.status)).length,
+  };
+}
+
+export function ResearchMap({ go, focus, onFocus, say, filter, setFilter }: { go: (n: Nav) => void; focus: number | null; onFocus: (id: number | null) => void; say: (text: string) => void; filter: Filter; setFilter: (f: Filter) => void }) {
   const [g] = useLive<Graph>(() => act('leads.graph'), ['leads', 'traffic', 'findings', 'scope', 'settings']);
   const [scope] = useLive<any>(() => act('scope.get'), ['scope', 'settings']);
   const [findings] = useLive<any[]>(() => act('findings.list'), ['findings']);
   const [view, setView] = useState<'graph' | 'list'>('graph');
-  const [filter, setFilter] = useState<Filter>('all');
+  const [zoom, setZoom] = useState(1);
+  const [folded, setFolded] = useState<Set<string>>(new Set());
+  const stage = useRef<HTMLDivElement>(null);
   const [find, setFind] = useState('');
   const [sel, setSel] = useState<Sel>(null);
   const [adding, setAdding] = useState('');
   useEffect(() => { if (focus !== null) { setSel({ lead: focus }); setView('graph'); setFilter('all'); setFind(''); } }, [focus]);
   const select = (s: Sel) => { setSel(s); onFocus(s && 'lead' in s ? s.lead : null); };
 
-  const leads = useMemo(() => (g?.leads ?? []).filter((l) => l.kind === 'lead' || l.requests > 0 || !!l.endpoint || !!l.claim), [g]);
+  const leads = useMemo(() => shownLeads(g), [g]);
   const byId = useMemo(() => new Map((g?.leads ?? []).map((l) => [l.id, l])), [g]);
-  const untestedEndpoints = (g?.endpoints ?? []).filter((e) => !e.leadIds.length && !e.requests);
   const probedOnly = (e: Endpoint) => !e.leadIds.length && e.requests > 0;
-  const counts = {
-    all: leads.length + (g?.endpoints ?? []).filter((e) => !e.leadIds.length).length,
-    confirmed: leads.filter((l) => l.status === 'confirmed').length,
-    active: leads.filter((l) => OPEN.has(l.status)).length,
-    untested: untestedEndpoints.length + leads.filter((l) => UNTESTED.has(l.status)).length,
-  };
+  const counts = countsOf(g);
+  // A lead takes the colour of its most severe finding. A lead without a finding has no severity yet.
+  const sevOf = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const f of findings ?? []) {
+      if (!f.leadId) continue;
+      const s = severityOf(f), had = m.get(f.leadId);
+      if (!had || SEV_RANK[s] < SEV_RANK[had]) m.set(f.leadId, s);
+    }
+    return m;
+  }, [findings]);
 
   const branches = useMemo<Branch[]>(() => {
     const q = find.trim().toLowerCase();
-    const keep = (l: Lead) => (filter === 'all' || (filter === 'confirmed' ? l.status === 'confirmed' : filter === 'active' ? OPEN.has(l.status) : UNTESTED.has(l.status)))
+    const keep = (l: Lead) => passes(filter, l.status)
       && (!q || l.title.toLowerCase().includes(q) || (l.endpoint ?? '').toLowerCase().includes(q));
     const sort = (ls: Lead[]) => [...ls].sort((a, b) => RANK[a.status] - RANK[b.status] || a.id - b.id);
     const cap = (ls: Lead[]) => (ls.length > MAX ? { leads: ls.slice(0, MAX - 1), hidden: ls.length - (MAX - 1) } : { leads: ls, hidden: 0 });
@@ -94,16 +118,43 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
     return [...out.slice(0, shown), { key: 'more', title: `${rest} more endpoint${rest === 1 ? '' : 's'}`, code: false, endpoint: null, leads: [], hidden: 0, more: rest, sub: 'Dead ends and untested \u00b7 open the list' }];
   }, [g, leads, byId, filter, find]);
 
-  // Layout: one row per lead; a branch sits level with the middle of its leads; the root with the middle of everything.
+  // Layout: one row per lead; a branch sits level with the middle of its leads; the root with the middle of everything. A folded branch keeps one row.
   const layout = useMemo(() => {
     let row = 0;
     const rows = branches.map((b) => {
-      const n = Math.max(1, b.leads.length + (b.hidden ? 1 : 0));
+      const shut = folded.has(b.key);
+      const kids = shut ? 0 : b.leads.length + (b.hidden ? 1 : 0);
+      const n = Math.max(1, kids);
       const first = row; row += n;
-      return { b, first, n, y: (first + (n - 1) / 2) * PITCH };
+      return { b, first, n, kids, shut, leads: shut ? [] : b.leads, y: (first + (n - 1) / 2) * PITCH };
     });
     return { rows, height: Math.max(1, row) * PITCH - (PITCH - B.h), rootY: rows.length ? (rows[0].y + rows[rows.length - 1].y) / 2 - (ROOT.h - B.h) / 2 : 0 };
-  }, [branches]);
+  }, [branches, folded]);
+  const W = L.x + L.w, H = Math.max(layout.height, ROOT.h);
+  const fit = () => {
+    const el = stage.current;
+    auto.current = false;
+    if (el) setZoom(Math.max(0.4, Math.min(1.25, (el.clientWidth - 64) / W, (el.clientHeight - 48) / H)));
+  };
+  // Until the tester zooms by hand, the map shrinks to stay whole when the space for it is narrow.
+  const auto = useRef(true);
+  useEffect(() => {
+    const el = stage.current;
+    if (!el) return;
+    const size = () => { if (auto.current) setZoom(Math.round(Math.max(0.6, Math.min(1, (el.clientWidth - 56) / W)) * 100) / 100); };
+    size();
+    const ro = new ResizeObserver(size);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [W, view]);
+  const step = (d: number) => { auto.current = false; setZoom((z) => Math.round(Math.max(0.4, Math.min(1.6, z + d)) * 10) / 10); };
+  const toggleFold = (key: string) => setFolded((f) => { const n = new Set(f); if (n.has(key)) n.delete(key); else n.add(key); return n; });
+  // A lead that is asked for is never left inside a folded branch.
+  useEffect(() => {
+    if (focus === null) return;
+    const home = branches.find((b) => b.leads.some((l) => l.id === focus));
+    if (home && folded.has(home.key)) toggleFold(home.key);
+  }, [focus, branches]);
 
   const targets: string[] = (scope?.scope.include ?? []).map((r: any) => `${r.host}${r.port ? `:${r.port}` : ''}`);
   const hostLabel = targets.length > 1 ? `${targets[0]} +${targets.length - 1}` : targets[0] ?? 'Project';
@@ -116,7 +167,11 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
     if (!t) return;
     act('leads.add', { title: t, endpoint: selEndpoint?.path ?? null }).then((l) => { setAdding(''); select({ lead: l.id }); }).catch(() => {});
   };
-  const wire = (l: Lead) => (l.status === 'confirmed' ? 'wire proven' : l.status === 'dead_end' || l.status === 'dropped' ? 'wire dead' : l.status === 'active' || l.claim || l.status === 'needs_review' ? 'wire lit' : 'wire');
+  const wire = (l: Lead) => (l.status === 'confirmed' ? 'wire proven' : l.status === 'dead_end' || l.status === 'dropped' ? 'wire dead' : 'wire');
+  // With something selected, its branch stays lit and the rest of the map steps back.
+  const litKey = selLead ? branches.find((b) => b.leads.some((l) => l.id === selLead.id))?.key ?? null : selEndpoint ? `e:${selEndpoint.path}` : null;
+  const dim = (key: string) => (litKey && litKey !== key ? ' dim' : '');
+  const on = (key: string, leadId?: number) => (litKey === key && (leadId === undefined || !selLead || selLead.id === leadId) ? ' on' : '');
   const mid = (y: number, h: number) => y + h / 2;
 
   return (
@@ -127,96 +182,102 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
             <button className={view === 'graph' ? 'on' : ''} aria-pressed={view === 'graph'} onClick={() => setView('graph')}>Graph</button>
             <button className={view === 'list' ? 'on' : ''} aria-pressed={view === 'list'} onClick={() => setView('list')}>List</button>
           </div>
-          <div role="group" aria-label="Filter" style={{ display: 'flex', gap: 6 }}>
-            {(['all', 'confirmed', 'active', 'untested'] as const).map((f) => (
-              <button key={f} className={filter === f ? 'fpill on' : 'fpill'} aria-pressed={filter === f} onClick={() => setFilter(f)}>{f[0].toUpperCase() + f.slice(1)} {counts[f]}</button>
+          <div className="filters" role="group" aria-label="Filter">
+            {FILTERS.map(([f, label]) => (
+              <button key={f} className={filter === f ? 'fpill on' : 'fpill'} aria-pressed={filter === f} onClick={() => setFilter(f)}>{label}<span className="n">{counts[f]}</span></button>
             ))}
           </div>
           {loose.length > 0 && <a className="ref small" title="Findings from the Access Tester that are not attached to a lead" onClick={() => go({ tool: 'access', findingId: loose[0].id })}>{loose.length} finding{loose.length === 1 ? '' : 's'} not on the map</a>}
         </div>
         <div className="gbar-right">
-          {(findings ?? []).some((f) => f.status === 'confirmed') && <button className="btn small" title="Save every confirmed finding as a Markdown report, with the commands to reproduce each one" onClick={() => { void exportReport(undefined, 'security-report'); }}>Export report</button>}
+          {(findings ?? []).some((f) => f.status === 'confirmed') && <button className="btn small" title="Save every confirmed finding as a Markdown report, with the commands to reproduce each one" onClick={() => { void exportReport(undefined, 'security-report'); }}><Icon name="export" size={13} />Export report</button>}
           <label htmlFor="find" className="sr">Find a lead or endpoint</label>
-          <input id="find" type="search" placeholder="Find" value={find} onChange={(e) => setFind(e.target.value)} />
+          <div className="search"><Icon name="search" size={14} /><input id="find" type="search" placeholder="Find" value={find} onChange={(e) => setFind(e.target.value)} /></div>
         </div>
       </div>
 
       {view === 'graph' && (
-        <div className="map-scroll">
-          {empty ? (
-            <div className="map-empty">
-              <b>Nothing on the map yet</b>
-              <span>Endpoints appear here as traffic in scope is recorded, and leads as you or the agent add them. A lead counts as tested only once requests were sent for it.</span>
-              <div className="inline-form" style={{ maxWidth: 360 }}>
-                <input className="grow" placeholder="Add a lead, e.g. Orders readable by other users" value={adding} onChange={(e) => setAdding(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && addLead()} />
-                <button className="btn" disabled={!adding.trim()} onClick={addLead}>Add</button>
+        <div className="map-stage" ref={stage}>
+          <div className="map-scroll" onWheel={(e) => { if (e.ctrlKey) step(e.deltaY < 0 ? 0.1 : -0.1); }}>
+            {empty ? (
+              <div className="map-empty">
+                <Icon name="sitemap" size={22} />
+                <b>Nothing on the map yet</b>
+                <span>Endpoints appear here as traffic in scope is recorded, and leads as you or the agent add them. A lead counts as tested only once requests were sent for it.</span>
+                <div className="inline-form" style={{ maxWidth: 360 }}>
+                  <input className="grow" placeholder="Add a lead, e.g. Orders readable by other users" value={adding} onChange={(e) => setAdding(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && addLead()} />
+                  <button className="btn" disabled={!adding.trim()} onClick={addLead}>Add</button>
+                </div>
+                {!scope?.scope.include.length && <a className="ref" onClick={() => go({ tool: 'settings' })}>Set a scope first</a>}
               </div>
-              {!scope?.scope.include.length && <a className="ref" onClick={() => go({ tool: 'settings' })}>Set a scope first</a>}
-            </div>
-          ) : !branches.length ? (
-            <div className="map-empty"><b>Nothing matches</b><span>No lead or endpoint fits this filter.</span><button className="btn" onClick={() => { setFilter('all'); setFind(''); }}>Show everything</button></div>
-          ) : (
-            <div className="map" style={{ width: L.x + L.w, height: Math.max(layout.height, ROOT.h) }}>
-              <svg width={L.x + L.w} height={layout.height} aria-hidden="true">
-                <path className="wire" d={`M ${ROOT.w} ${mid(layout.rootY, ROOT.h)} H ${B.x - 40}`} />
-                {layout.rows.length > 1 && <path className="wire" d={`M ${B.x - 40} ${mid(layout.rows[0].y, B.h)} V ${mid(layout.rows[layout.rows.length - 1].y, B.h)}`} />}
-                {layout.rows.map((r) => <path key={r.b.key} className="wire" d={`M ${B.x - 40} ${mid(r.y, B.h)} H ${B.x}`} />)}
-                {layout.rows.map((r) => {
-                  const kids = r.b.leads.length + (r.b.hidden ? 1 : 0);
-                  if (!kids) return null;
-                  const tx = L.x - 40, by = mid(r.y, B.h);
-                  const ys = Array.from({ length: kids }, (_, i) => mid((r.first + i) * PITCH, L.h));
-                  const first = r.b.leads[0];
-                  return (
-                    <g key={`k${r.b.key}`}>
-                      <path className={kids === 1 && first ? wire(first) : 'wire'} d={`M ${B.x + B.w} ${by} H ${tx}`} />
-                      {kids > 1 && <path className="wire" d={`M ${tx} ${ys[0]} V ${ys[kids - 1]}`} />}
-                      {ys.map((y, i) => <path key={i} className={r.b.leads[i] ? wire(r.b.leads[i]) : 'wire dead'} d={`M ${tx} ${y} H ${L.x}`} />)}
-                    </g>
-                  );
-                })}
-                {(g?.links ?? []).map((k, i) => {
-                  const pos = (id: number) => { for (const r of layout.rows) { const j = r.b.leads.findIndex((l) => l.id === id); if (j >= 0) return mid((r.first + j) * PITCH, L.h); } return null; };
-                  const a = pos(k.a), b = pos(k.b);
-                  if (a === null || b === null) return null;
-                  const x = L.x + L.w;
-                  return <path key={`l${i}`} className="wire link" d={`M ${x} ${a} C ${x + 36} ${a} ${x + 36} ${b} ${x} ${b}`} />;
-                })}
-              </svg>
-              <div className="gn root" style={{ left: 0, top: layout.rootY, width: ROOT.w, height: ROOT.h }}>
-                <span><span className="t1">{hostLabel}</span><span className="t2">{g!.endpoints.length} endpoint{g!.endpoints.length === 1 ? '' : 's'} · {leads.length} lead{leads.length === 1 ? '' : 's'}</span></span>
+            ) : !branches.length ? (
+              <div className="map-empty"><b>Nothing matches</b><span>No lead or endpoint fits this filter.</span><button className="btn" onClick={() => { setFilter('all'); setFind(''); }}>Show everything</button></div>
+            ) : (
+              <div className="map-zoom" style={{ width: W * zoom, height: H * zoom }}>
+                <div className={litKey ? 'map focus' : 'map'} style={{ width: W, height: H, transform: `scale(${zoom})` }}>
+                  <svg width={W} height={H} aria-hidden="true">
+                    {layout.rows.map((r) => <path key={r.b.key} className={`wire${dim(r.b.key)}${on(r.b.key)}`} d={curve(ROOT.w, mid(layout.rootY, ROOT.h), B.x, mid(r.y, B.h))} />)}
+                    {layout.rows.flatMap((r) => Array.from({ length: r.kids }, (_, i) => {
+                      const l = r.leads[i];
+                      return <path key={`${r.b.key}:${i}`} className={`${l ? wire(l) : 'wire dead'}${dim(r.b.key)}${l ? on(r.b.key, l.id) : ''}`} d={curve(B.x + B.w, mid(r.y, B.h), L.x, mid((r.first + i) * PITCH, L.h))} />;
+                    }))}
+                    {(g?.links ?? []).map((k, i) => {
+                      const pos = (id: number) => { for (const r of layout.rows) { const j = r.leads.findIndex((l) => l.id === id); if (j >= 0) return mid((r.first + j) * PITCH, L.h); } return null; };
+                      const a = pos(k.a), b = pos(k.b);
+                      if (a === null || b === null) return null;
+                      return <path key={`l${i}`} className="wire link" d={`M ${W} ${a} C ${W + 36} ${a} ${W + 36} ${b} ${W} ${b}`} />;
+                    })}
+                  </svg>
+                  <div className="gn root" style={{ left: 0, top: layout.rootY, width: ROOT.w, height: ROOT.h }}>
+                    <Icon name="globe" size={16} />
+                    <span className="gtx"><span className="t1">{hostLabel}</span><span className="t2">{g!.endpoints.length} endpoint{g!.endpoints.length === 1 ? '' : 's'} · {leads.length} lead{leads.length === 1 ? '' : 's'}</span></span>
+                  </div>
+                  {layout.rows.map((r) => {
+                    const b = r.b, e = b.endpoint;
+                    const total = b.leads.length + b.hidden;
+                    const cls = ['gn branch', b.more ? 'more' : e && !e.leadIds.length && !e.requests ? 'untested' : '', e && selEndpoint?.path === e.path ? 'sel' : ''].join(' ') + dim(b.key);
+                    const click = () => (b.more ? (setView('list'), setFilter(filter === 'all' ? 'untested' : filter)) : e ? select({ endpoint: e.path }) : b.leads[0] && select({ lead: b.leads[0].id }));
+                    return [
+                      <button key={b.key} className={cls} style={{ left: B.x, top: r.y, width: B.w, height: B.h }} onClick={click}>
+                        <span className="gtx"><span className={b.code ? 't1 code' : 't1'}>{b.title}</span><span className="t2">{b.sub}</span></span>
+                        {e && <span className="tip"><b>Endpoint</b>{e.firstRequestId ? `First seen in req ${e.firstRequestId}, recorded ${e.seen} time${e.seen === 1 ? '' : 's'}.` : 'Named by a lead; not seen in traffic yet.'}{e.leadIds.length ? '' : ' Nobody has tested it.'}<span className="dim">Click for details</span></span>}
+                      </button>,
+                      total > 0 && (
+                        <button key={`${b.key}~`} className={`gfold${r.shut ? ' shut' : ''}${dim(b.key)}`} style={{ left: B.x + B.w - 10, top: r.y + B.h / 2 - 10 }} aria-expanded={!r.shut} aria-label={r.shut ? `Show ${total} lead${total === 1 ? '' : 's'}` : 'Fold this branch'} title={r.shut ? `Show ${total} lead${total === 1 ? '' : 's'}` : 'Fold this branch'} onClick={() => toggleFold(b.key)}>
+                          {r.shut ? total : <Icon name="minus" size={12} />}
+                        </button>
+                      ),
+                    ];
+                  })}
+                  {layout.rows.flatMap((r) => [
+                    ...r.leads.map((l, i) => {
+                      const k = look(l), sev = sevOf.get(l.id);
+                      return (
+                        <button key={l.id} id={`lead${l.id}`} className={`gn lead st-${k.cls}${sev ? ` sev-${sev} has-sev` : ''}${selLead?.id === l.id ? ' sel' : ''}${dim(r.b.key)}`} style={{ left: L.x, top: (r.first + i) * PITCH, width: L.w, height: L.h }} onClick={() => select({ lead: l.id })}>
+                          <Icon name={k.icon} size={16} className={`sicon${l.status === 'active' && l.requests ? ' pulse' : ''}`} />
+                          <span className="gtx"><span className="t1">{l.title}</span><span className="t2">{k.label}{l.requests ? ` · ${l.requests} req` : ''}</span></span>
+                          {sev && <Severity s={sev} />}
+                          <span className="tip right"><b>Lead {l.id} · {k.chip}</b>{clip(l.claim ?? l.stopReason ?? (l.note || 'No notes yet.'))}<span className="dim">{l.requests} request{l.requests === 1 ? '' : 's'} · {isAgent(l.author) ? 'by the agent' : 'by you'} · click for details</span></span>
+                        </button>
+                      );
+                    }),
+                    ...(!r.shut && r.b.hidden ? [(
+                      <button key={`${r.b.key}+`} className={`gn lead more${dim(r.b.key)}`} style={{ left: L.x, top: (r.first + r.b.leads.length) * PITCH, width: L.w, height: L.h }} onClick={() => { setView('list'); setFind(r.b.title); }}>
+                        <span className="gtx"><span className="t1">{r.b.hidden} more leads</span><span className="t2">Open the list</span></span>
+                      </button>
+                    )] : []),
+                  ])}
+                </div>
               </div>
-              {layout.rows.map((r) => {
-                const b = r.b, e = b.endpoint;
-                const cls = ['gn', b.more ? 'more' : e && !e.leadIds.length && !e.requests ? 'untested' : '', e && selEndpoint?.path === e.path ? 'sel' : ''].join(' ');
-                const click = () => (b.more ? (setView('list'), setFilter(filter === 'all' ? 'untested' : filter)) : e ? select({ endpoint: e.path }) : b.leads[0] && select({ lead: b.leads[0].id }));
-                return (
-                  <button key={b.key} className={cls} style={{ left: B.x, top: r.y, width: B.w, height: B.h }} onClick={click}>
-                    <span>
-                      <span className={b.code ? 't1 code' : 't1'}>{b.title}</span><span className="t2">{b.sub}</span>
-                      {e && <span className="tip"><b>Endpoint</b>{e.firstRequestId ? `First seen in req ${e.firstRequestId}, recorded ${e.seen} time${e.seen === 1 ? '' : 's'}.` : 'Named by a lead; not seen in traffic yet.'}{e.leadIds.length ? '' : ' Nobody has tested it.'}<span className="dim">Click for details</span></span>}
-                    </span>
-                  </button>
-                );
-              })}
-              {layout.rows.flatMap((r) => [
-                ...r.b.leads.map((l, i) => {
-                  const k = look(l);
-                  return (
-                    <button key={l.id} id={`lead${l.id}`} className={`gn ${k.cls} ${selLead?.id === l.id ? 'sel' : ''}`} style={{ left: L.x, top: (r.first + i) * PITCH, width: L.w, height: L.h }} onClick={() => select({ lead: l.id })}>
-                      <span>
-                        <span className="t1">{l.title}</span><span className="t2">{k.label}</span>
-                        <span className="tip right"><b>Lead {l.id} · {k.chip}</b>{clip(l.claim ?? l.stopReason ?? (l.note || 'No notes yet.'))}<span className="dim">{l.requests} request{l.requests === 1 ? '' : 's'} · {isAgent(l.author) ? 'by the agent' : 'by you'} · click for details</span></span>
-                      </span>
-                    </button>
-                  );
-                }),
-                ...(r.b.hidden ? [(
-                  <button key={`${r.b.key}+`} className="gn more" style={{ left: L.x, top: (r.first + r.b.leads.length) * PITCH, width: L.w, height: L.h }} onClick={() => { setView('list'); setFind(r.b.title); }}>
-                    <span><span className="t1">{r.b.hidden} more leads</span><span className="t2">Open the list</span></span>
-                  </button>
-                )] : []),
-              ])}
+            )}
+          </div>
+          {!empty && branches.length > 0 && (
+            <div className="zoomer" role="group" aria-label="Zoom">
+              <button aria-label="Zoom out" title="Zoom out" onClick={() => step(-0.1)}><Icon name="minus" size={14} /></button>
+              <button className="pct" title="Back to 100%" onClick={() => { auto.current = false; setZoom(1); }}>{Math.round(zoom * 100)}%</button>
+              <button aria-label="Zoom in" title="Zoom in" onClick={() => step(0.1)}><Icon name="plus" size={14} /></button>
+              <span className="sep" />
+              <button aria-label="Fit to screen" title="Fit to screen" onClick={fit}><Icon name="fit" size={14} /></button>
             </div>
           )}
         </div>
@@ -238,7 +299,7 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
                   for (const l of leads.filter((x) => !x.endpoint)) rows.push({ key: `l${l.id}`, path: null, lead: l, e: null });
                   const shown = rows.filter((r) => {
                     const s = r.lead?.status;
-                    const pass = filter === 'all' || (filter === 'confirmed' ? s === 'confirmed' : filter === 'active' ? !!s && OPEN.has(s) : r.lead ? UNTESTED.has(s!) : !r.e?.requests);
+                    const pass = filter === 'all' || (r.lead ? passes(filter, s!) : filter === 'untested' && !r.e?.requests);
                     return pass && (!q || (r.path ?? '').toLowerCase().includes(q) || (r.lead?.title ?? '').toLowerCase().includes(q));
                   }).sort((a, b) => (a.lead ? RANK[a.lead.status] : 8) - (b.lead ? RANK[b.lead.status] : 8));
                   if (!shown.length) return <tr><td colSpan={5} className="muted">Nothing matches this filter.</td></tr>;
@@ -248,7 +309,7 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
                       <tr key={r.key} className="click" onClick={() => { select(r.lead ? { lead: r.lead.id } : { endpoint: r.path! }); }}>
                         <th scope="row">{r.path ? <code>{r.path}</code> : <span className="muted">No endpoint yet</span>}</th>
                         <td>{r.lead ? <a className="ref">{r.lead.title}</a> : <span className="muted">{r.e?.requests ? 'Swept by another lead' : 'No lead yet'}</span>}</td>
-                        <td><span className={`pill ${k?.cls ?? ''}`}>{k?.chip ?? (r.e?.requests ? 'Probed, nothing claimed' : 'Not tested')}</span></td>
+                        <td><span className="pill"><Icon name={k?.icon ?? 's-untested'} size={13} />{k?.chip ?? (r.e?.requests ? 'Probed, nothing claimed' : 'Not tested')}</span>{r.lead && sevOf.get(r.lead.id) && <> <Severity s={sevOf.get(r.lead.id)!} /></>}</td>
                         <td className="mono">{r.lead ? r.lead.requests : r.e?.requests ?? 0}</td>
                         <td style={{ color: r.lead && isAgent(r.lead.author) ? 'var(--agent)' : 'var(--you)' }}>{r.lead ? (isAgent(r.lead.author) ? 'Agent' : 'You') : ''}</td>
                       </tr>
@@ -268,13 +329,13 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
             <div><div className="small muted">Endpoint</div><h2 className="mono" style={{ fontSize: 15 }}>{selEndpoint.path}</h2></div>
             <span className="pill">{selEndpoint.leadIds.length ? `${selEndpoint.leadIds.length} lead${selEndpoint.leadIds.length === 1 ? '' : 's'}` : selEndpoint.requests ? 'Probed, nothing claimed' : 'Not tested'}</span>
             <div className="sum">Recorded {selEndpoint.seen} time{selEndpoint.seen === 1 ? '' : 's'}{selEndpoint.firstRequestId ? <>, first in <a className="ref" onClick={() => go({ tool: 'traffic', requestId: selEndpoint.firstRequestId! })}>req {selEndpoint.firstRequestId}</a></> : ''}.</div>
-            <button className="btn primary big" onClick={() => say(`Test the endpoint ${selEndpoint.path}. Add a lead for each idea with endpoint "${selEndpoint.path}", and pass its leadId on the requests you send.`)}>Ask the agent to test it</button>
+            <button className="btn primary" onClick={() => say(`Test the endpoint ${selEndpoint.path}. Add a lead for each idea with endpoint "${selEndpoint.path}", and pass its leadId on the requests you send.`)}>Ask the agent to test it</button>
           </div>
           <div className="gd-side">
             <div className="gd-h"><h3>Leads here</h3><IconButton icon="close" label="Close details" onClick={() => select(null)} /></div>
             {!selEndpoint.leadIds.length && <div className="muted" style={{ padding: '8px 0' }}>{selEndpoint.requests ? `A lead sent ${selEndpoint.requests} request${selEndpoint.requests === 1 ? '' : 's'} here while sweeping and claimed nothing. No lead is about this endpoint itself.` : 'No lead has sent a request here, so this endpoint does not count as tested.'}</div>}
             {selEndpoint.leadIds.map((id) => byId.get(id)).filter(Boolean).map((l) => (
-              <button key={l!.id} className="frow" onClick={() => select({ lead: l!.id })}><span className="grow">{l!.title}</span><span className={`pill ${look(l!).cls}`}>{look(l!).chip}</span></button>
+              <button key={l!.id} className="frow" onClick={() => select({ lead: l!.id })}><span className="grow">{l!.title}</span><span className="pill"><Icon name={look(l!).icon} size={13} />{look(l!).chip}</span></button>
             ))}
             <div className="inline-form" style={{ marginTop: 8 }}>
               <input className="grow" placeholder="Add your own lead for this endpoint" value={adding} onChange={(e) => setAdding(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && addLead()} />
@@ -327,7 +388,7 @@ function LeadDetail({ lead: l, close, go, say }: { lead: Lead; close: () => void
         <div className="ld-title">
           <div className="small muted">Lead {l.id}{l.endpoint ? <> · <code>{l.endpoint}</code></> : ''} · {isAgent(l.author) ? 'by the agent' : 'by you'}</div>
           <h2>{l.title}</h2>
-          <span className={`pill ${k.cls}`}>{k.chip}</span>
+          <span className="pill"><Icon name={k.icon} size={13} />{k.chip}</span>
         </div>
         <div className="ld-tools">
           <IconButton icon="rename" label="Rename" on={mode === 'rename'} onClick={() => open('rename', l.title)} />
@@ -351,7 +412,7 @@ function LeadDetail({ lead: l, close, go, say }: { lead: Lead; close: () => void
         <div className="ld-list">
           {findings.map((f) => f.kind === 'by-hand' ? (
             <div key={f.id} className="frow" style={{ cursor: 'default' }}>
-              <span className="verdict byhand">Confirmed by you</span>
+              <Verdict v="byhand" />
               <span className="grow muted">Your own check, not a fixed rule. Finding {f.id}.</span>
               <button className="btn ghost small" onClick={() => { act('findings.withdraw', { id: f.id }).catch(() => {}); }}>Take back</button>
             </div>
@@ -360,7 +421,7 @@ function LeadDetail({ lead: l, close, go, say }: { lead: Lead; close: () => void
               {f.status !== l.status && <Verdict v={f.status} />}
               <span className="chip id">Finding {f.id}</span>
               <span className="grow">{f.title}</span>
-              <span className="go" aria-hidden="true">›</span>
+              <Icon name="right" size={14} />
             </button>
           ))}
         </div>

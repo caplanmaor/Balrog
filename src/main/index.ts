@@ -131,7 +131,7 @@ async function main() {
   });
 
   win = new BrowserWindow({
-    width: 1440, height: 900, minWidth: 900, minHeight: 600, backgroundColor: '#F6F7F9', title: 'Balrog', autoHideMenuBar: true,
+    width: 1440, height: 900, minWidth: 900, minHeight: 600, backgroundColor: '#0E1015', title: 'Balrog', autoHideMenuBar: true,
     icon: path.join(app.getAppPath(), 'resources', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
     webPreferences: { preload: path.join(here, '../preload/index.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false },
   });

@@ -54,6 +54,10 @@ export interface Identity {
   markers: string[];
   /** Latest authentication headers seen per host for this profile. */
   auth: Record<string, Record<string, string>>;
+  /** When each host's session was last seen, so a stale one can be told from a fresh one. */
+  at?: Record<string, number>;
+  /** How to sign this user in again: requests to replay in order, and where the session comes out. */
+  signIn?: { steps: number[]; tokenField?: string; tokenHost?: string; scheme?: string };
 }
 
 export interface SenderTab {

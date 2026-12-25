@@ -267,8 +267,12 @@ function Waiting({ go, running, auto, onCount }: { go: (n: Nav) => void; running
     <>
       {approvals?.map((a) => (
         <div key={`a${a.id}`} className="ask">
-          <div className="ask-head">Needs your approval<div className="tags"><span className="chip warn">Changes data</span></div></div>
-          <div className="what"><Author author={a.author} /> wants to: <b title={a.action}>{actionLabel(a.action).toLowerCase()}</b>{a.reason ? `: ${a.reason}` : ''}<br /><span className="warn-text">{a.why}</span></div>
+          <div className="ask-head">Needs your approval<div className="tags"><span className="chip warn">{/out of scope/.test(a.why) ? 'Reaches outside scope' : /sensitive/.test(a.why) ? 'Sensitive' : 'Changes data'}</span></div></div>
+          <div className="what">
+            <Author author={a.author} /> wants to {a.ask ? <><b className="mono">{a.ask.what}</b> on {a.ask.host}</> : <b>use {a.action}</b>}{a.reason ? <>, to {a.reason.replace(/^to /i, '')}</> : ''}.
+            {a.ask && <> <a className="ref" onClick={() => go({ tool: a.ask.open.kind === 'tab' ? 'sender' : 'bulk', tabId: a.ask.open.id })}>See the full request</a></>}
+            <br /><span className="warn-text">Why it asks: {a.why}.</span>
+          </div>
           <div className="btns">
             <button className="btn primary big" onClick={() => act('approvals.decide', { id: a.id, approve: true }).catch(() => {})}>Approve</button>
             <button className="btn ghost big" onClick={() => act('approvals.decide', { id: a.id, approve: false }).catch(() => {})}>Deny</button>

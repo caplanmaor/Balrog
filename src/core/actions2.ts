@@ -138,10 +138,10 @@ export function registerMoreActions(e: Engine) {
   });
   e.define({
     name: 'bulk.run', tool: 'bulk', effect: 'network', schema: z.object({ id: z.number().int() }),
-    description: 'Run an attack: send every planned request at the attack\'s rate and record status, length, time and match counts. Sent requests cannot be undone.',
+    description: 'Run an attack: send every planned request at the attack\'s rate and record status, length, time and match counts. If the target rate limits (429), the run waits as long as it asks and sends that row again, up to three times, then stops and says which rows were not tested. Sent requests cannot be undone.',
     targets: (e, p) => {
       const { attack, requests } = planned(e, p.id);
-      return requests.map((r) => { const req = parseRequest(r.raw); return { url: urlOf(attack.target, req.target), method: req.method }; });
+      return requests.map((r) => { const req = parseRequest(r.raw); return { url: urlOf(attack.target, req.target), method: req.method, text: req.body.toString('utf8').slice(0, 20_000) }; });
     },
     run: async (e, p, actor, reason, ctx) => {
       const { attack, requests } = planned(e, p.id);
@@ -155,6 +155,7 @@ export function registerMoreActions(e: Engine) {
       const gap = 1000 / attack.ratePerSec;
       let stopped: string | null = null;
       let sent = 0;
+      let waits = 0, waited = 0;
       const leadId = ctx.leadId ?? e.draftLead('attack', attack.id);
       try {
         for (let idx = 0; idx < requests.length; idx++) {
@@ -163,6 +164,19 @@ export function registerMoreActions(e: Engine) {
           const row: BulkResult = { idx, payloads: requests[idx].payloads, requestId: null, status: null, length: null, ms: null, matches: rules.map(() => 0), error: null };
           try {
             const { id, response } = await e.send(actor, { target: attack.target, bytes: prepareRaw(requests[idx].raw), source: 'bulk', reason: reason ?? `Bulk Sender: ${attack.title}`, leadId });
+            // A rate-limited answer says nothing about the payload. Wait as long as the target asks, then send that row again.
+            const retryAfter = Number(response.headers.find(([k]) => k.toLowerCase() === 'retry-after')?.[1]);
+            if (response.status === 429 || (response.status === 503 && retryAfter > 0)) {
+              sent++;
+              if (waits >= 3) { stopped = `The target is rate limiting (${response.status}). Stopped at row ${idx + 1} of ${requests.length} so no answer is missed; the rows from there on were not tested.`; break; }
+              const pause = Math.min(Math.max(retryAfter || 10, 1), 60);
+              waits++; waited += pause;
+              e.store.saveAttack({ ...e.store.getAttack(attack.id)!, status: 'running' });
+              e.changed('bulk');
+              for (let s = 0; s < pause * 4 && !flag.cancelled; s++) await new Promise((r) => setTimeout(r, 250));
+              idx--;
+              continue;
+            }
             const text = response.body.toString('utf8');
             Object.assign(row, { requestId: id, status: response.status, length: response.body.length, ms: Math.round(response.durationMs), error: response.error, matches: rules.map((re) => text.match(re)?.length ?? 0) });
             sent++;
@@ -184,7 +198,7 @@ export function registerMoreActions(e: Engine) {
       }
       const results = e.store.listResults(attack.id);
       return {
-        result: { sent, planned: requests.length, stopped, groups: groupResults(results).slice(0, 20) },
+        result: { sent, planned: requests.length, stopped, ...(waits ? { rateLimited: `The target rate limited ${waits} time${waits === 1 ? '' : 's'}; waited ${waited} s in all and sent those rows again.` } : {}), groups: groupResults(results).slice(0, 20) },
         detail: `${sent} of ${requests.length} sent${stopped ? `, stopped: ${stopped}` : ''}`,
       };
     },

@@ -57,8 +57,8 @@ export function registerActions(e: Engine) {
   // ---------------------------------------------------------------- project
   e.define({
     name: 'project.info', tool: 'settings', effect: 'read', schema: none,
-    description: 'Project settings: whether permission to test was confirmed, and hosts passed through without interception.',
-    run: (e) => ({ result: { permissionConfirmed: e.store.kvGet('permissionConfirmed', false), passthroughHosts: e.store.kvGet<string[]>('passthroughHosts', []) } }),
+    description: 'The open project (its id changes when the tester opens another one, and everything you were working on stays behind in the old one), whether permission to test was confirmed, and hosts passed through without interception.',
+    run: (e) => ({ result: { project: e.project, permissionConfirmed: e.store.kvGet('permissionConfirmed', false), passthroughHosts: e.store.kvGet<string[]>('passthroughHosts', []) } }),
   });
   e.define({
     name: 'project.confirmPermission', tool: 'settings', effect: 'control', schema: none,
@@ -291,7 +291,7 @@ export function registerActions(e: Engine) {
       const tab = e.store.getTab(p.tabId);
       if (!tab) throw new Error(`No tab ${p.tabId}`);
       const req = parseRequest(tab.raw);
-      return [{ url: urlOf(tab.target, req.target), method: req.method }];
+      return [{ url: urlOf(tab.target, req.target), method: req.method, text: req.body.toString('utf8').slice(0, 100_000) }];
     },
     run: async (e, p, actor, reason, ctx) => {
       const tab = e.store.getTab(p.tabId);
@@ -386,7 +386,7 @@ export function registerActions(e: Engine) {
   e.define({
     name: 'access.identities', tool: 'access', effect: 'read', schema: none,
     description: 'Test users (browser profiles), the hosts each is signed in to, and their owner markers.',
-    run: (e) => ({ result: Object.entries(e.identities).map(([name, id]) => ({ name, markers: id.markers, hosts: Object.fromEntries(Object.entries(id.auth).map(([h, a]) => [h, Object.keys(a)])) })) }),
+    run: (e) => ({ result: Object.entries(e.identities).map(([name, id]) => ({ name, markers: id.markers, hosts: Object.fromEntries(Object.entries(id.auth).map(([h, a]) => [h, Object.keys(a)])), seenAt: id.at ?? {}, canSignInAgain: !!id.signIn })) }),
   });
   e.define({
     name: 'access.setIdentity', tool: 'access', effect: 'setting', testerOnly: true,
@@ -414,20 +414,26 @@ export function registerActions(e: Engine) {
       if (!Object.keys(auth).length) throw new BlockedError(`Request ${p.requestId} carries no cookie or authorization header, so there is no session to adopt.`);
       const ids = { ...e.identities } as Record<string, Identity>;
       const prev = ids[p.name] ?? { markers: [], auth: {} };
-      ids[p.name] = { markers: p.markers ?? prev.markers, auth: { ...prev.auth, [hostKey(r)]: auth } };
+      ids[p.name] = { ...prev, markers: p.markers ?? prev.markers, auth: { ...prev.auth, [hostKey(r)]: auth }, at: { ...(prev.at ?? {}), [hostKey(r)]: r.ts } };
+      // Earlier requests sent with this same session are this user's too.
+      const same = JSON.stringify(auth);
+      e.store.tagIdentity(e.store.listRequests({ host: r.host, limit: 1000 }).filter((s) => s.port === r.port && !s.identity)
+        .filter((s) => JSON.stringify(authHeadersOf(e.store.getRequest(s.id)!.reqHeaders)) === same).map((s) => s.id), p.name);
       return { result: { name: p.name, host: r.host, headers: Object.keys(auth), markers: ids[p.name].markers }, undo: kvSetting(e, 'identities', ids, 'access'), detail: `${p.name} from request ${p.requestId}` };
     },
   });
   e.define({
     name: 'access.candidates', tool: 'access', effect: 'read',
     schema: z.object({ owner: z.string(), host: z.string().optional(), includeUnsafe: z.boolean().default(false), limit: z.number().int().max(1000).default(300) }),
-    description: 'In-scope requests the owner made through the proxy, one per distinct method and URL, with the values that look like object IDs. These are the candidates for a two-user replay.',
+    description: 'In-scope requests the owner made, through the proxy or sent as them, one per distinct method and URL, with the values that look like object IDs. These are the candidates for a two-user replay.',
     run: (e, p) => {
       const seen = new Set<string>();
       const out = [];
       const scope = e.scope;
-      for (const s of e.store.listRequests({ identity: p.owner, source: 'proxy', host: p.host, limit: 2000 })) {
-        const key = `${s.method} ${s.host}${s.path}`;
+      for (const s of e.store.listRequests({ identity: p.owner, host: p.host, limit: 2000 })) {
+        const key = `${s.method} ${s.host}:${s.port}${s.path}`;
+        // The owner's own requests, through the browser or sent for them by an agent. Replays and sweeps are not candidates.
+        if (s.source === 'access' || s.source === 'bulk') continue;
         if (seen.has(key) || s.status === null || s.status >= 400) continue;
         // Once a scope exists, only in-scope requests are offered, so a replay never reaches a third party by default.
         if (scope.include.length && !inScope(scope, urlOfRecord(s))) continue;
@@ -714,7 +720,19 @@ export function registerActions(e: Engine) {
   e.define({
     name: 'approvals.list', tool: 'agent', effect: 'read', schema: z.object({ status: z.enum(['pending', 'approved', 'denied', 'used']).optional() }),
     description: 'Requests for approval and their status.',
-    run: (e, p) => ({ result: e.store.listApprovals(p.status) }),
+    run: (e, p) => ({
+      result: e.store.listApprovals(p.status).map((a) => {
+        // What exactly is being asked for, so the tester approves a request and not an action name.
+        const params = a.params as { tabId?: number; id?: number };
+        const tab = a.action === 'sender.send' && params.tabId !== undefined ? e.store.getTab(params.tabId) : null;
+        const attack = a.action === 'bulk.run' && params.id !== undefined ? e.store.getAttack(params.id) : null;
+        const line = (raw: string) => raw.split(/\r?\n/)[0].replace(/\s+HTTP\/[\d.]+$/, '');
+        const ask = tab ? { what: `send ${line(tab.raw)}`, host: `${tab.target.host}:${tab.target.port}`, open: { kind: 'tab', id: tab.id } }
+          : attack ? { what: `run "${attack.title}" (${line(attack.raw)}, many times)`, host: `${attack.target.host}:${attack.target.port}`, open: { kind: 'attack', id: attack.id } }
+          : null;
+        return { ...a, ask };
+      }),
+    }),
   });
   e.define({
     name: 'approvals.decide', tool: 'agent', effect: 'control', schema: z.object({ id: z.number().int(), approve: z.boolean() }),

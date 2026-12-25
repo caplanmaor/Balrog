@@ -333,11 +333,13 @@ function activityOf(action: string, a: Record<string, unknown>): string {
 }
 
 function describe(err: unknown): string {
+  if (err instanceof Anthropic.APIError && /credit balance/i.test(err.message)) return 'the Claude API account behind this key is out of credit. Add credit in the Claude Console (Plans and Billing), or pick another provider or key in Settings. Nothing on the map was lost.';
+  if (err instanceof Anthropic.APIError && err.status === 529) return 'the Claude API is overloaded right now. Say "continue" in a minute.';
   if (err instanceof Anthropic.AuthenticationError) return 'the Claude API rejected the key. Check it in Settings.';
   if (err instanceof Anthropic.PermissionDeniedError) return `the key may not use this model or feature. ${err.message}`;
   if (err instanceof Anthropic.NotFoundError) return 'the Claude API does not know this model. Pick another in Settings.';
   if (err instanceof Anthropic.RateLimitError) return 'rate limited by the Claude API. Try again shortly.';
-  if (err instanceof Anthropic.APIError) return `Claude API error ${err.status ?? ''}: ${err.message}`;
+  if (err instanceof Anthropic.APIError) return `Claude API error ${err.status ?? ''}: ${err.message.replace(/^\d+\s+/, '').replace(/\s*\(request_id:[^)]*\)/, '')}`;
   return err instanceof Error ? err.message : String(err);
 }
 

@@ -6,6 +6,8 @@ const HEADER_LINE = /^([A-Za-z0-9!#$%&'*+.^_`|~-]+)(\s*:\s*)(.*)$/gm;
 const JWT = /\b(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.)([A-Za-z0-9_-]{4,})\b/g;
 /** Token shapes that are secret wherever they turn up, such as in a file the target should not be serving. */
 const KNOWN_TOKEN = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{16,})\b|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g;
+/** Lines like SecretAccessKey=... or db_password: ... in config files, environment dumps and form bodies. */
+const KEY_VALUE = /(?<!\{\{)\b([\w.-]*(?:secret|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key)[\w.-]*[ \t]*[=:][ \t]*)(?!\{\{secret:)([^\s&"'<>,;{}()\u00a7]{8,})/gi;
 const URL_PASSWORD = /(\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:)([^\s/@]{6,})(@)/gi;
 const JSON_SECRET = /("(?:[\w-]*(?:token|secret|password|passwd|api_?key|session)[\w-]*)"\s*:\s*")([^"\\{}]{6,})(")/gi;
 const PLACEHOLDER = /\{\{secret:[0-9a-f]{10}\}\}/g;
@@ -74,6 +76,7 @@ export class Redactor {
     out = out.replace(JWT, (_m, readable: string, signature: string) => `${readable}${this.hide(signature)}`);
     out = out.replace(KNOWN_TOKEN, (m) => this.hide(m));
     out = out.replace(URL_PASSWORD, (_m, a: string, v: string, c: string) => `${a}${this.hide(v)}${c}`);
+    out = out.replace(KEY_VALUE, (_m, a: string, v: string) => `${a}${this.hideValue(v)}`);
     out = out.replace(JSON_SECRET, (_m, a: string, v: string, c: string) => `${a}${this.hideValue(v)}${c}`);
     // Any value already known to be secret, wherever it appears (for example echoed in a body).
     for (const [value, p] of this.byValue) if (value.length >= 8 && out.includes(value)) out = out.split(value).join(p);

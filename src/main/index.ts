@@ -24,6 +24,9 @@ async function main() {
   const dataDir = app.getPath('userData');
   const projects = new Projects(dataDir);
   const engine = new Engine(projects.pathOf(projects.open(projects.current.id).id));
+  // The name an outside agent sees for the open project. A rename or a new target changes the name, not the id.
+  const nameProject = () => { const p = projects.current; engine.project = { id: p.id, name: p.name ?? p.target ?? 'New project' }; };
+  nameProject();
   const proxy = new Proxy(engine, dataDir);
   const tokens = new TokenStore(dataDir);
   const mcp = new McpServer(engine, tokens);
@@ -41,6 +44,7 @@ async function main() {
     await agent.quiesce();
     proxy.reset();
     engine.open(projects.pathOf(projects.open(id).id));
+    nameProject();
     browser.profilesDir = projects.profilesOf(id);
     agent.reload();
     win?.webContents.reload();
@@ -51,7 +55,7 @@ async function main() {
   await listenWithFallback((p) => mcp.start(p), 8765).catch((e) => startup.push(`MCP server did not start: ${e.message}`));
 
   engine.on('event', (event: { type: string; topics?: string[] }) => {
-    if (event.type === 'changed' && event.topics?.some((t) => t === 'scope' || t === 'source')) { projects.note(targetOf()); event.topics.push('projects'); }
+    if (event.type === 'changed' && event.topics?.some((t) => t === 'scope' || t === 'source')) { projects.note(targetOf()); nameProject(); event.topics.push('projects'); }
     win?.webContents.send('event', event);
   });
 
@@ -66,7 +70,7 @@ async function main() {
     'projects.list': () => { projects.note(targetOf()); return projects.list(); },
     'projects.create': async (name?: string) => { const p = projects.create(name); await openProject(p.id); return p; },
     'projects.open': async (id: string) => { if (id !== projects.current.id) await openProject(id); },
-    'projects.rename': (id: string, name: string) => { projects.rename(id, name); engine.changed('projects'); },
+    'projects.rename': (id: string, name: string) => { projects.rename(id, name); nameProject(); engine.changed('projects'); },
     'projects.remove': (id: string) => { projects.remove(id); engine.changed('projects'); },
     'tokens.list': () => tokens.list(),
     'tokens.create': (name: string) => tokens.create(name),

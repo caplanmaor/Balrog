@@ -35,6 +35,7 @@ export function App() {
   const [agentState] = useLive<any>(() => app('agent.settings'), ['chat']);
   const [scope] = useLive<any>(() => act('scope.get'), ['scope', 'settings', 'task']);
   const [project, reloadProject] = useLive<any>(() => act('project.info'), ['settings']);
+  const [waiting] = useLive<any[]>(() => act('approvals.list', { status: 'pending' }), ['approvals']);
 
   // The agent never switches tabs: it leaves a badge and the tester decides when to look.
   useEffect(() => onEvent((e) => {
@@ -68,7 +69,8 @@ export function App() {
   const tab = (t: { id: string; label: string }) => (
     <button key={t.id} className={nav.tool === t.id ? 'tab active' : 'tab'} aria-current={nav.tool === t.id ? 'page' : undefined} onClick={() => go({ tool: t.id })}>
       {t.label}
-      {badges[t.id] && <span className="badge" title={badges[t.id]}>New</span>}
+      {t.id === 'agent' && nav.tool !== 'agent' && !!waiting?.length && <span className="badge ask-badge" title="An agent is waiting for your approval">{waiting.length} waiting</span>}
+      {badges[t.id] && <span className="badge dot-badge" title={`An agent worked here. ${badges[t.id]}`} aria-label="An agent worked here" />}
     </button>
   );
   const activeTool = TOOLS.find((t) => t.id === nav.tool);
@@ -109,7 +111,7 @@ export function App() {
             <div className="menu-wrap" ref={toolsRef}>
               <button className={activeTool ? 'tab active' : 'tab'} aria-expanded={toolsOpen} onClick={() => setToolsOpen(!toolsOpen)}>
                 {activeTool ? activeTool.label : 'Tools'} ▾
-                {toolBadges > 0 && !toolsOpen && <span className="badge" title="An agent left something in a tool">New</span>}
+                {toolBadges > 0 && !toolsOpen && <span className="badge dot-badge" title="An agent worked in one of these tools" aria-label="An agent worked in one of these tools" />}
               </button>
               {toolsOpen && <div className="menu">{TOOLS.map(tab)}</div>}
             </div>

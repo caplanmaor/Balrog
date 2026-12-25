@@ -5,6 +5,7 @@ import { Redactor } from './redact.js';
 import { inScope, SAFE_METHODS } from './scope.js';
 import { parseRequest, urlOf } from './httpText.js';
 import { sendRaw, type RawResponse } from './rawSender.js';
+import { authHeadersOf } from './accessTester.js';
 import {
   actorLabel, BlockedError, type ActionResult, type Actor, type Identity, type Scope, type Source, type Target, type TaskState,
 } from './types.js';
@@ -24,7 +25,7 @@ export interface ActionDef<S extends z.ZodType = z.ZodType> {
   effect: Effect;
   testerOnly?: boolean;
   /** Network actions list every request they will send so scope, limits and approval are checked first. */
-  targets?: (e: Engine, params: z.infer<S>, agent?: boolean) => { url: string; method: string }[];
+  targets?: (e: Engine, params: z.infer<S>, agent?: boolean) => { url: string; method: string; text?: string }[];
   run: (e: Engine, params: z.infer<S>, actor: Actor, reason: string | null, ctx: { leadId: number | null }) => Promise<RunOutput> | RunOutput;
 }
 
@@ -97,7 +98,23 @@ export class Engine extends EventEmitter {
   /** How far the agent goes on its own: every endpoint and parameter, or the main flows only. */
   get depth(): 'quick' | 'thorough' { return this.store.kvGet<'quick' | 'thorough'>('depth', 'thorough'); }
 
-  approvalReason(t: { url: string; method: string }): string | null {
+  /** Hosts outside scope that a request's path, query or body names as a URL: places the target might be made to contact. */
+  foreignHosts(text: string): string[] {
+    const scope = this.scope;
+    let decoded = text;
+    try { decoded = decodeURIComponent(text); } catch { /* keep as written */ }
+    const out = new Set<string>();
+    for (const m of `${text}\n${decoded}`.matchAll(/\bhttps?:\/\/(?:[^\s\/@"'<>]*@)?(\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::(\d+))?/gi)) {
+      const url = m[0].replace(/^(https?:\/\/)[^\/]*@/i, '$1');
+      if (!inScope(scope, url)) out.add(`${m[1]}${m[2] ? `:${m[2]}` : ''}`);
+    }
+    return [...out];
+  }
+
+  approvalReason(t: { url: string; method: string; text?: string }): string | null {
+    // The scope covers where requests go. This covers where a request sends the target.
+    const foreign = this.foreignHosts(`${t.url.replace(/^https?:\/\/[^\/]+/i, '')}\n${t.text ?? ''}`);
+    if (foreign.length) return `this asks the target to contact ${foreign.slice(0, 3).join(', ')}, which ${foreign.length === 1 ? 'is' : 'are'} out of scope`;
     // Off by default so the agent can work end to end; the tester can turn it on. Sensitive endpoints always ask.
     if (this.confirmChanges && !SAFE_METHODS.has(t.method.toUpperCase())) return `${t.method} ${t.url} may change data`;
     if (this.isSensitive(t.url)) return `${t.url} is marked sensitive`;
@@ -209,7 +226,7 @@ export class Engine extends EventEmitter {
       this.store.kvSet('task', { ...fresh, used: { ...fresh.used, requests: fresh.used.requests + 1 } });
     }
     const id = this.store.insertRequest({
-      source: req.source, author: actorLabel(actor), reason: req.reason, identity: req.identity, leadId: req.leadId, method: parsed.method || '?', target: req.target,
+      source: req.source, author: actorLabel(actor), reason: req.reason, identity: req.identity ?? this.identityOf(req.target, parsed.headers), leadId: req.leadId, method: parsed.method || '?', target: req.target,
       path: parsed.target, reqHeaders: parsed.headers, reqBody: parsed.body, rawRequest: req.bytes,
     });
     const response = await sendRaw(req.target, req.bytes, { timeoutMs: req.timeoutMs });
@@ -218,6 +235,17 @@ export class Engine extends EventEmitter {
     this.changed('traffic', 'task');
     return { id, response };
   }
+
+  /** The test user whose saved session a request carries, if any. */
+  identityOf(target: { host: string; port: number }, headers: [string, string][]): string | null {
+    const auth = JSON.stringify(authHeadersOf(headers));
+    if (auth === '{}') return null;
+    const key = `${target.host}:${target.port}`;
+    for (const [name, id] of Object.entries(this.identities)) if (JSON.stringify(id.auth[key] ?? null) === auth) return name;
+    return null;
+  }
+  /** The open project, as the tester named it. Set by the app; an outside agent reads it to know where it is working. */
+  project: { id: string; name: string } | null = null;
 
   /** Hosts whose certificate is not trusted (self-signed, expired, wrong name). Worth knowing, and worth reporting. */
   get certificates(): Record<string, string> { return this.store.kvGet<Record<string, string>>('certificates', {}); }
@@ -243,6 +271,7 @@ export class Engine extends EventEmitter {
     const prev = JSON.stringify(id.auth[host] ?? {});
     id.auth[host] = { ...(id.auth[host] ?? {}), ...auth };
     if (JSON.stringify(id.auth[host]) === prev) return;
+    id.at = { ...(id.at ?? {}), [host]: Date.now() };
     ids[profile] = id;
     this.store.kvSet('identities', ids);
     this.changed('access');

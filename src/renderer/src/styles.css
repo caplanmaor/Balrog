@@ -68,6 +68,8 @@ code { font-family: var(--mono); font-size: 12.5px; }
 .menu-foot { display: flex; gap: 6px; padding: 8px 4px 2px; margin-top: 4px; border-top: 1px solid var(--line); }
 .target .mono { font-size: 12px; }
 .badge { background: var(--agent); color: #fff; font-size: 10px; font-weight: 700; padding: 1px 7px; border-radius: 999px; }
+.badge.dot-badge { width: 7px; height: 7px; padding: 0; display: inline-block; margin-left: 6px; vertical-align: middle; }
+.badge.ask-badge { background: var(--warn); margin-left: 6px; }
 .target { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 7px; }
 .target b { color: var(--text); font-weight: 600; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--err-dot); flex: none; }

@@ -79,6 +79,8 @@ export class Store {
       if (!have) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS requests_lead ON requests(lead_id)');
+    // Nothing runs across a restart: a Bulk Sender run the app was closed on is stopped, not running.
+    this.db.exec("UPDATE bulk_attacks SET status = 'stopped' WHERE status = 'running'");
   }
   close() { this.db.close(); }
 
@@ -251,6 +253,11 @@ export class Store {
   getFinding(id: number): Finding | null {
     const r = this.db.prepare('SELECT * FROM findings WHERE id = ?').get(id);
     return r ? this.findingRow(r) : null;
+  }
+  /** Labels requests as sent by a test user. A request that already has a user keeps it. */
+  tagIdentity(ids: number[], name: string) {
+    const q = this.db.prepare('UPDATE requests SET identity = ? WHERE id = ? AND identity IS NULL');
+    for (const id of ids) q.run(name, id);
   }
   removeFinding(id: number) { this.db.prepare('DELETE FROM findings WHERE id = ?').run(id); }
   setFindingEvidence(id: number, evidence: unknown) {

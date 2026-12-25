@@ -84,6 +84,15 @@ export async function callTool(engine: Engine, client: string, name: string, arg
   const def = [...engine.actions.values()].find((d) => toolName(d.name) === name);
   if (!def) return { status: 'error' as const, message: `Unknown tool: ${name}` };
   const { reason, approvalId, leadId, ...rest } = args;
+  const shape = (def.schema as { shape?: Record<string, unknown> }).shape;
+  if (shape) {
+    const known = Object.keys(shape);
+    const unknown = Object.keys(rest).filter((k) => !known.includes(k));
+    if (unknown.length) {
+      const near = (k: string) => known.find((n) => n.toLowerCase().startsWith(k.toLowerCase().slice(0, 4)) || k.toLowerCase().startsWith(n.toLowerCase().slice(0, 4)));
+      return { status: 'error' as const, message: `${name} has no parameter ${unknown.map((k) => `"${k}"${near(k) ? ` (did you mean "${near(k)}"?)` : ''}`).join(', ')}. It takes: ${known.join(', ') || 'nothing'}.` };
+    }
+  }
   // `leadId` is a real parameter of a few actions (a filter, or the lead to attach to); everywhere else it only labels the work.
   const own = 'leadId' in ((def.schema as { shape?: Record<string, unknown> }).shape ?? {});
   const params = own && leadId !== undefined ? { ...rest, leadId } : rest;

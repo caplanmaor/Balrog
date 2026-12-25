@@ -235,7 +235,7 @@ export function registerAgentTools(e: Engine) {
         evidence: { labels: ['The request that saved it', 'The page that shows it'], markersFound: [hit] },
         requestIds: [a.id, b.id], leadId: ctx.leadId,
       });
-      if (ctx.leadId) e.store.creditRequests(ctx.leadId, [a.id, b.id], true);
+      e.placeFinding(id, [a.id, b.id], ctx.leadId, actor);
       e.changed('findings', 'leads');
       return { result: e.store.getFinding(id), detail: `finding ${id}` };
     },
@@ -259,7 +259,7 @@ export function registerAgentTools(e: Engine) {
         evidence: { labels: ['The request and the redirect it got'], markersFound: [location] },
         requestIds: [r.id], leadId: ctx.leadId,
       });
-      if (ctx.leadId) e.store.creditRequests(ctx.leadId, [r.id], true);
+      e.placeFinding(id, [r.id], ctx.leadId, actor);
       e.changed('findings', 'leads');
       return { result: e.store.getFinding(id), detail: `finding ${id}` };
     },

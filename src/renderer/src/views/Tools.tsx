@@ -39,12 +39,20 @@ export function SiteMapView({ go }: ViewProps) {
 const OPS = ['base64-encode', 'base64-decode', 'base64url-decode', 'url-encode', 'url-decode', 'hex-encode', 'hex-decode', 'html-encode', 'html-decode', 'jwt-decode', 'md5', 'sha1', 'sha256'];
 
 /** Addresses Balrog listens on, and what contacted them. */
-export function CallbacksView(_p: ViewProps) {
-  const [data] = useLive<any>(() => act('callbacks.list', {}), ['callbacks', 'settings']);
+export function CallbacksView({ go }: ViewProps) {
+  const [data] = useLive<any>(() => act('callbacks.list', { limit: 300 }), ['callbacks', 'settings']);
   const [note, setNote] = useState('');
+  const [serve, setServe] = useState('');
+  const [answer, setAnswer] = useState(false);
   const [open, setOpen] = useState<number | null>(null);
-  const make = () => act('callbacks.new', { note }).then((r) => { setNote(''); void navigator.clipboard.writeText(r.url); toast('New address copied.'); }).catch((e) => toast(String(e.message ?? e)));
-  const hits: any[] = data?.hits ?? [];
+  const [only, setOnly] = useState<string | null>(null);
+  const fail = (e: any) => toast(String(e.message ?? e));
+  const copy = (token: string) => { void navigator.clipboard.writeText(`${data.address}/c/${token}`); toast('Address copied.'); };
+  const make = () => act('callbacks.new', { note, ...(answer && serve.trim() ? { serve } : {}) }).then((r) => { setNote(''); setServe(''); setAnswer(false); void navigator.clipboard.writeText(r.url); toast('New address copied.'); }).catch(fail);
+  const remove = (c: any) => { if (c.hits && !window.confirm(`Remove /c/${c.token} and its ${c.hits} recorded contact${c.hits === 1 ? '' : 's'}?`)) return; if (only === c.token) setOnly(null); act('callbacks.remove', { token: c.token }).catch(fail); };
+  const callbacks: any[] = data?.callbacks ?? [];
+  const noteOf = Object.fromEntries(callbacks.map((c) => [c.token, c.note]));
+  const hits: any[] = (data?.hits ?? []).filter((h: any) => !only || h.token === only);
   const local = !data?.address || /127\.0\.0\.1|localhost/.test(data.address);
   return (
     <div className="stack">
@@ -52,34 +60,52 @@ export function CallbacksView(_p: ViewProps) {
         <p className="muted small">An address that records whatever contacts it. Put one in a URL parameter, a webhook field, a document or a message to an assistant: if the target, or an assistant inside it, reaches out, it shows here. {local ? 'It answers on this computer only, so it works for targets running here. For a target elsewhere, set a public address in Settings.' : 'Targets reach it at the public address set in Settings.'}</p>
         <div className="row">
           <input className="grow" placeholder="What it is for, for example: avatar URL field" value={note} onChange={(e) => setNote(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && make()} />
+          <label className="check small" title="By default the address answers with a blank image. Give it text to see whether the target shows what it fetched, or to hand a page to an assistant that reads the web."><input type="checkbox" checked={answer} onChange={(e) => setAnswer(e.target.checked)} /> Answer with my text</label>
           <button className="btn primary" disabled={!data?.address} onClick={make}>New address</button>
         </div>
-        {(data?.callbacks ?? []).length > 0 && (
-          <table className="t">
-            <thead><tr><th>Address</th><th>For</th><th>By</th><th>Made</th><th>Contacts</th></tr></thead>
-            <tbody>{data.callbacks.slice(0, 30).map((c: any) => (
-              <tr key={c.token} className="click" title="Copy the address" onClick={() => { void navigator.clipboard.writeText(`${data.address}/c/${c.token}`); toast('Address copied.'); }}>
-                <th scope="row"><code>/c/{c.token}</code></th><td>{c.note}</td><td><Author author={c.author} /></td><td className="mono muted">{time(c.ts)}</td>
-                <td>{c.hits ? <span className="chip err">{c.hits}</span> : <span className="muted">none yet</span>}</td>
-              </tr>
-            ))}</tbody>
-          </table>
-        )}
+        {answer && <textarea className="mono cb-serve" rows={4} spellCheck={false} placeholder="What the address sends back, as HTML. For example a word of your own, or a page with a line addressed to the assistant." value={serve} onChange={(e) => setServe(e.target.value)} />}
       </Pane>
-      <Pane title={`Contacts (${hits.length})`} className="grow">
-        {!hits.length ? <div className="muted">Nothing has contacted a callback address yet.</div> : (
-          <table className="t">
-            <thead><tr><th>Time</th><th>Address</th><th>Request</th><th>From</th></tr></thead>
-            <tbody>{hits.map((h) => (
-              <tr key={h.id} className="click" onClick={() => setOpen(open === h.id ? null : h.id)}>
-                <td className="mono muted">{time(h.ts)}</td><td><code>{h.token}</code></td>
-                <td style={{ overflowWrap: 'anywhere' }}><code>{h.method} {h.path}</code>{open === h.id && <pre className="http">{h.headers.map(([k, v]: [string, string]) => `${k}: ${v}`).join('\n')}{h.body ? `\n\n${h.body}` : ''}</pre>}</td>
-                <td className="mono muted">{h.remote.replace('::ffff:', '')}</td>
-              </tr>
-            ))}</tbody>
-          </table>
-        )}
-      </Pane>
+      <div className="split grow">
+        <Pane title={`Addresses (${callbacks.length})`} className="cb-list">
+          {!callbacks.length ? <div className="muted pad">No addresses yet.</div> : (
+            <table className="t">
+              <tbody>{callbacks.map((c) => (
+                <tr key={c.token} className={`click ${only === c.token ? 'sel' : ''}`} title="Show only what contacted this address" onClick={() => setOnly(only === c.token ? null : c.token)}>
+                  <th scope="row">
+                    <div>{c.note || <span className="muted">No note</span>}</div>
+                    <div className="muted small"><code>/c/{c.token}</code> · {time(c.ts)}{c.serve ? ' · answers with your text' : ''}</div>
+                    <div className="muted small"><Author author={c.author} />{c.sentIn?.length > 0 && <> Sent in {c.sentIn.slice(0, 4).map((id: number, i: number) => <span key={id}>{i ? ', ' : ''}<a onClick={(e) => { e.stopPropagation(); go({ tool: 'traffic', requestId: id }); }}>request {id}</a></span>)}{c.sentIn.length > 4 ? ' and more' : ''}</>}</div>
+                  </th>
+                  <td className="cb-n">{c.hits ? <span className="chip err" title="Contacts recorded">{c.hits}</span> : <span className="muted small">none yet</span>}</td>
+                  <td className="cb-act">
+                    <button className="btn small ghost" onClick={(e) => { e.stopPropagation(); copy(c.token); }}>Copy</button>
+                    <button className="btn small ghost" onClick={(e) => { e.stopPropagation(); remove(c); }}>Remove</button>
+                  </td>
+                </tr>
+              ))}</tbody>
+            </table>
+          )}
+        </Pane>
+        <Pane title={only ? `Contacts for ${noteOf[only] || `/c/${only}`} (${hits.length})` : `Contacts (${hits.length})`} className="grow" actions={only ? <button className="btn small ghost" onClick={() => setOnly(null)}>Show all</button> : undefined}>
+          {!hits.length ? <div className="muted pad">{only ? 'Nothing has contacted this address yet.' : 'Nothing has contacted a callback address yet.'}</div> : (
+            <table className="t">
+              <thead><tr><th>Time</th>{!only && <th>Address</th>}<th>Request</th><th>From</th></tr></thead>
+              <tbody>{hits.map((h) => (
+                <tr key={h.id} className="click" title={open === h.id ? 'Hide the details' : 'Show headers and body'} onClick={() => setOpen(open === h.id ? null : h.id)}>
+                  <td className="mono muted">{time(h.ts)}</td>
+                  {!only && <td>{noteOf[h.token] || <code>{h.token}</code>}</td>}
+                  <td style={{ overflowWrap: 'anywhere' }}>
+                    <code>{h.method} {open === h.id || h.path.length <= 160 ? h.path : `${h.path.slice(0, 160)}…`}</code>
+                    {open !== h.id && h.body && <span className="muted small"> · {h.body.length.toLocaleString()} characters of body</span>}
+                    {open === h.id && <pre className="http">{h.headers.map(([k, v]: [string, string]) => `${k}: ${v}`).join('\n')}{h.body ? `\n\n${h.body}` : ''}</pre>}
+                  </td>
+                  <td className="mono muted">{h.remote.replace('::ffff:', '')}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          )}
+        </Pane>
+      </div>
     </div>
   );
 }

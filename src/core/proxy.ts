@@ -95,11 +95,15 @@ export class Proxy implements ProxyControl {
       https: { key: ca.key, cert: ca.cert, tlsPassthrough: passthrough.map((hostname) => ({ hostname })) },
       http2: 'fallback', recordTraffic: false, suggestChanges: false,
     });
-    await server.forAnyRequest().thenPassThrough({
+    // Editing a response means holding all of it first, which stalls a reply that arrives in pieces (a chat answer, live notifications).
+    // So responses are only held while a response rule is switched on; otherwise they pass straight through and are recorded when they end.
+    const editsResponses = () => this.engine.store.kvGet<MatchReplaceRule[]>('rules', []).some((r) => r.enabled && r.on.startsWith('response-'));
+    await server.forAnyRequest().matching(() => editsResponses()).thenPassThrough({
       ignoreHostHttpsErrors: true,
       beforeRequest: (req) => this.onRequest(req),
       beforeResponse: (res, req) => this.onResponse(res, req),
     });
+    await server.forUnmatchedRequest().thenPassThrough({ ignoreHostHttpsErrors: true, beforeRequest: (req) => this.onRequest(req) });
     await server.forAnyWebSocket().thenPassThrough({ ignoreHostHttpsErrors: true });
     const ws = (m: mockttp.WebSocketMessage) => {
       this.engine.store.addWsMessage(m.streamId, m.direction, m.isBinary, Buffer.from(m.content));

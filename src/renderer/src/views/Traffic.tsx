@@ -9,6 +9,7 @@ export function TrafficView({ nav, go }: ViewProps) {
   const [source, setSource] = useState('');
   const [scoped, setScoped] = useState(false);
   const [selected, setSelected] = useState<number | null>(nav.requestId ?? null);
+  const [raw, setRaw] = useState(false);
   const [showRules, setShowRules] = useState(false);
   useEffect(() => { if (nav.requestId) setSelected(nav.requestId); }, [nav.requestId]);
 
@@ -67,7 +68,13 @@ export function TrafficView({ nav, go }: ViewProps) {
             </div>
             <div className="split grow">
               <Pane className="grow" title="Request"><HttpText text={detail.request} /></Pane>
-              <Pane className="grow" title="Response"><HttpText text={detail.response} empty={detail.error ?? 'No response yet'} /></Pane>
+              <Pane className="grow" title="Response" actions={detail.reply ? (
+                <span className="seg" title="The reply as the user reads it, or the response as it was sent">
+                  <button className={raw ? '' : 'on'} onClick={() => setRaw(false)}>Reply</button><button className={raw ? 'on' : ''} onClick={() => setRaw(true)}>As sent</button>
+                </span>
+              ) : undefined}>
+                {detail.reply && !raw ? <pre className="http reply">{detail.reply}</pre> : <HttpText text={detail.response.split('\r\n\r\n--- The streamed reply, put together ---')[0]} empty={detail.error ?? 'No response yet'} />}
+              </Pane>
             </div>
           </div>
         )}

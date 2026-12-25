@@ -65,7 +65,7 @@ export function App() {
     return () => window.removeEventListener('keydown', key);
   }, [task?.takenOver]);
 
-  const View = { agent: AgentView, traffic: TrafficView, sitemap: SiteMapView, sender: SenderView, bulk: BulkView, access: AccessView, callbacks: CallbacksView, decoder: CallbacksView, DecoderView, compare: CompareView, history: HistoryView, settings: SettingsView }[nav.tool] ?? AgentView;
+  const View = { agent: AgentView, traffic: TrafficView, sitemap: SiteMapView, sender: SenderView, bulk: BulkView, access: AccessView, callbacks: CallbacksView, decoder: DecoderView, compare: CompareView, history: HistoryView, settings: SettingsView }[nav.tool] ?? AgentView;
   const tab = (t: { id: string; label: string }) => (
     <button key={t.id} className={nav.tool === t.id ? 'tab active' : 'tab'} aria-current={nav.tool === t.id ? 'page' : undefined} onClick={() => go({ tool: t.id })}>
       {t.label}

@@ -91,7 +91,23 @@ export class Engine extends EventEmitter {
   get sensitive(): string[] { return this.store.kvGet<string[]>('sensitive', []); }
   get identities(): Record<string, Identity> { return this.store.kvGet('identities', {}); }
 
-  changed(...topics: string[]) { this.emit('event', { type: 'changed', topics }); }
+/**
+   * A finding made by a proof rule always sits on the map: on the lead it was proved for, else on the lead its request was sent for,
+   * else on a new lead of its own. An agent that proves something without first adding a lead does not leave it off the map.
+   */
+  placeFinding(findingId: number, requestIds: number[], leadId: number | null | undefined, actor: Actor) {
+    let id = leadId ?? requestIds.map((r) => (this.store.getRequest(r) as { leadId?: number | null } | null)?.leadId).find((l): l is number => !!l) ?? null;
+    const given = !!leadId;
+    if (!id) {
+      const f = this.store.getFinding(findingId);
+      if (!f) return;
+      id = this.store.addLead({ parentId: null, kind: 'lead', title: f.title.split(': ')[0].slice(0, 120), note: '', author: actorLabel(actor), placedByTester: false }).id;
+    }
+    if (!given) this.store.setFindingLead(findingId, id);
+    this.store.creditRequests(id, requestIds, true);
+  }
+
+    changed(...topics: string[]) { this.emit('event', { type: 'changed', topics }); }
 
   isSensitive(url: string): boolean {
     return this.sensitive.some((p) => {

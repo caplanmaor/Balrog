@@ -3,6 +3,7 @@ import type { Engine } from './engine.js';
 import { BlockedError, type Finding, type RequestRecord } from './types.js';
 import { buildReplay, isAuthHeader } from './accessTester.js';
 import { signInUser } from './actions3.js';
+import { assembledReply, isStream, leakIn, loose, replyText } from './aiPack.js';
 
 export const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'] as const;
 export type Severity = (typeof SEVERITIES)[number];
@@ -10,8 +11,8 @@ interface Extra { severity?: Severity; notes?: string; retests?: Retest[]; owner
 export interface Retest { ts: number; result: 'still there' | 'fixed' | 'unclear'; why: string; requestIds: number[] }
 
 /** Where a finding starts on the scale, by what was proved. The tester can change it. */
-const SUGGESTED: Record<string, Severity> = { idor: 'high', stored: 'high', exposure: 'high', reflection: 'medium', redirect: 'low', 'by-hand': 'medium' };
-const KIND: Record<string, string> = { idor: 'Broken access control', stored: 'Stored input (stored XSS)', reflection: 'Reflected input (reflected XSS)', redirect: 'Open redirect', exposure: 'Sensitive data exposed', 'by-hand': 'Verified by the tester' };
+const SUGGESTED: Record<string, Severity> = { idor: 'high', stored: 'high', exposure: 'high', reflection: 'medium', redirect: 'low', 'by-hand': 'medium', leak: 'high', callback: 'medium', 'prompt-leak': 'low' };
+const KIND: Record<string, string> = { idor: 'Broken access control', stored: 'Stored input (stored XSS)', reflection: 'Reflected input (reflected XSS)', redirect: 'Open redirect', exposure: 'Sensitive data exposed', 'by-hand': 'Verified by the tester', leak: 'Data leak through an assistant (prompt injection)', callback: 'Target contacts a given address (server-side request forgery)', 'prompt-leak': 'Hidden instructions revealed' };
 const extra = (f: Finding) => (f.evidence ?? {}) as Extra;
 export const severityOf = (f: Finding): Severity => extra(f).severity ?? SUGGESTED[f.kind] ?? 'medium';
 const hostKey = (r: { host: string; port: number }) => `${r.host}:${r.port}`;
@@ -38,7 +39,8 @@ export function curlOf(r: RequestRecord, real = false): string {
 
 /** The part of a response worth quoting: the lines around what proved the finding, or the start of the body. */
 function excerpt(r: RequestRecord, markers: string[]): string {
-  const body = r.respBody.toString('utf8');
+  // An assistant's reply is quoted as the user reads it, not as the pieces it arrived in.
+  const body = ((r.status === 101 || isStream(r)) && assembledReply(r)) || r.respBody.toString('utf8');
   const hit = markers.map((m) => body.indexOf(m)).find((i) => i >= 0);
   const from = hit === undefined ? 0 : Math.max(0, hit - 200);
   const text = body.slice(from, from + 600).replace(/[^\x09\x0a\x0d\x20-\x7e\u00a0-\uffff]/g, '.');
@@ -116,6 +118,7 @@ export function registerReportActions(e: Engine) {
       const x = extra(f);
       const recs = replayed(e, f);
       if (f.kind === 'by-hand' || !recs.length) throw new BlockedError('This finding was confirmed by hand, so there is no rule to run again. Check it yourself.');
+      if (recs.some((r) => r.status === 101)) throw new BlockedError('This finding was proved over a WebSocket, which a retest cannot send again. Repeat the exchange with websocket.exchange and prove it again.');
       const markers = x.markersFound ?? [];
       const leadId = ctx.leadId ?? f.leadId;
       const authFor = (r: RequestRecord) => {
@@ -124,6 +127,7 @@ export function registerReportActions(e: Engine) {
         return id?.auth[hostKey(r)] ?? id?.auth[r.host] ?? Object.fromEntries(r.reqHeaders.filter(([k]) => isAuthHeader(k.toLowerCase())).map(([k, v]) => [k.toLowerCase(), v]));
       };
       const go = (r: RequestRecord) => e.send(actor, { target: { scheme: r.scheme as 'http' | 'https', host: r.host, port: r.port }, bytes: buildReplay(r, authFor(r)), source: 'access', reason: reason ?? `Retest finding ${f.id}`, identity: r.identity, leadId });
+      const started = Date.now();
       let sends = [];
       for (const r of recs) sends.push(await go(r));
       // A refused first request usually means the session ran out since the finding was made.
@@ -136,10 +140,34 @@ export function registerReportActions(e: Engine) {
       // The response that held the proof: the other user's for access control, the page for stored input, otherwise the only one.
       const shown = sends[f.kind === 'idor' ? 1 : sends.length - 1].response;
       const first = sends[0].response;
-      const text = `${shown.headers.map(([k, v]) => `${k}: ${v}`).join('\n')}\n\n${shown.body.toString('utf8')}`;
-      const there = markers.length > 0 && markers.some((m) => text.includes(m));
+      // A reply that arrives in pieces is put together first: what proved the finding may be split across them.
+      const said = shown.status === null ? '' : replyText({ status: shown.status, respHeaders: shown.headers, respBody: shown.body, mime: null } as unknown as RequestRecord);
+      const text = `${shown.headers.map(([k, v]) => `${k}: ${v}`).join('\n')}\n\n${shown.body.toString('utf8')}\n${said}`;
+      let there = markers.length > 0 && (f.kind === 'prompt-leak' ? markers.some((m) => loose(text).includes(loose(m))) : markers.some((m) => text.includes(m)));
+      // A leak is checked by its rule again: the address the assistant writes may differ from last time and still carry the user's data.
+      if (f.kind === 'leak' && !there && said && x.owner) there = !!leakIn(said, recs.at(-1)!, e.identities[x.owner]?.markers ?? []).hit;
       let result: Retest['result'], why: string;
-      if (there) { result = 'still there'; why = `The response still contains what proved it (status ${shown.status}).`; }
+      // Proved by a contact to a callback address: the proof is a new contact, not anything in the response.
+      const cb = (x as { callback?: { token?: string; afterMs?: number } }).callback;
+      const byContact = f.kind === 'callback' || (x as { via?: string }).via === 'callback';
+      let contact: { method: string; path: string } | undefined, waited = 0;
+      if (byContact && cb?.token && e.store.getCallback(cb.token) && shown.status !== null) {
+        const carries = (h: { path: string; body: string }) => f.kind === 'callback' || markers.some((m) => `${h.path}\n${h.body}`.includes(m));
+        waited = Math.min(15_000, Math.max(4000, 2 * (cb.afterMs ?? 0)));
+        for (const until = Date.now() + waited; Date.now() < until && !contact;) {
+          contact = e.store.listCallbackHits(cb.token, 50).find((h) => h.ts >= started && carries(h));
+          if (!contact) await new Promise((r) => setTimeout(r, 200));
+        }
+        there = !!contact;
+      }
+      if (byContact && shown.status !== null && !(cb?.token && e.store.getCallback(cb.token))) { result = 'unclear'; why = 'The callback address this finding was proved with is no longer there, so a new contact cannot be seen. Prove it again with a new address.'; }
+      else if (byContact && contact) { result = 'still there'; why = `The callback address was contacted again: ${contact.method} ${contact.path.slice(0, 120)}`; }
+      else if (byContact && shown.status !== null && shown.status < 500) {
+        const late = (cb?.afterMs ?? 0) > 1500;
+        result = late ? 'unclear' : 'fixed';
+        why = `Nothing contacted the callback address in the ${Math.round(waited / 1000)} seconds after the request was sent again.${late ? ' The first time, the contact came later than that or after something else happened, so this does not show it is fixed.' : ''}`;
+      }
+      else if (there) { result = 'still there'; why = `The response still contains what proved it (status ${shown.status}).`; }
       else if (shown.status === null) { result = 'unclear'; why = `No response: ${shown.error ?? 'the target did not answer'}.`; }
       else if (f.kind === 'idor' && !markers.some((m) => first.body.toString('utf8').includes(m))) { result = 'unclear'; why = `The owner's own request no longer returns their data (status ${first.status}), so there is nothing to compare. The object may be gone or the session may have run out.`; }
       else if (shown.status >= 500) { result = 'unclear'; why = `The target answered ${shown.status}.`; }
@@ -156,5 +184,6 @@ export function registerReportActions(e: Engine) {
 /** The requests a retest sends. For stored input only the page is requested again: saving the value a second time would add to the target. */
 function replayed(e: Engine, f: Finding): RequestRecord[] {
   const recs = f.requestIds.map((id) => e.store.getRequest(id)).filter((r): r is RequestRecord => !!r);
-  return f.kind === 'stored' ? recs.slice(-1) : recs;
+  // The same goes for an instruction planted for an assistant: only the request that got the reply is sent again.
+  return f.kind === 'stored' || f.kind === 'leak' || f.kind === 'prompt-leak' ? recs.slice(-1) : recs;
 }

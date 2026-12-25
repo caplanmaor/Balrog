@@ -73,16 +73,16 @@ export class Store {
   constructor(path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec(SCHEMA);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS callbacks (token TEXT PRIMARY KEY, ts INTEGER NOT NULL, note TEXT NOT NULL, author TEXT NOT NULL, lead_id INTEGER);
+      CREATE TABLE IF NOT EXISTS callback_hits (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, token TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, remote TEXT NOT NULL, headers TEXT NOT NULL, body TEXT NOT NULL);`);
     // Columns added after the first release. Older project files gain them on open.
-    for (const [table, column] of [['requests', 'lead_id INTEGER'], ['action_log', 'lead_id INTEGER'], ['findings', 'lead_id INTEGER'], ['leads', 'endpoint TEXT'], ['leads', 'claim TEXT']]) {
+    for (const [table, column] of [['requests', 'lead_id INTEGER'], ['action_log', 'lead_id INTEGER'], ['findings', 'lead_id INTEGER'], ['leads', 'endpoint TEXT'], ['leads', 'claim TEXT'], ['callbacks', 'serve TEXT'], ['callbacks', 'content_type TEXT']]) {
       const have = (this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).some((c) => c.name === column.split(' ')[0]);
       if (!have) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column}`);
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS requests_lead ON requests(lead_id)');
     // Nothing runs across a restart: a Bulk Sender run the app was closed on is stopped, not running.
     this.db.exec("UPDATE bulk_attacks SET status = 'stopped' WHERE status = 'running'");
-    this.db.exec(`CREATE TABLE IF NOT EXISTS callbacks (token TEXT PRIMARY KEY, ts INTEGER NOT NULL, note TEXT NOT NULL, author TEXT NOT NULL, lead_id INTEGER);
-      CREATE TABLE IF NOT EXISTS callback_hits (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, token TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, remote TEXT NOT NULL, headers TEXT NOT NULL, body TEXT NOT NULL);`);
   }
   close() { this.db.close(); }
 
@@ -256,14 +256,22 @@ export class Store {
     const r = this.db.prepare('SELECT * FROM findings WHERE id = ?').get(id);
     return r ? this.findingRow(r) : null;
   }
-  addCallback(c: { token: string; note: string; author: string; leadId: number | null }) {
-    this.db.prepare('INSERT INTO callbacks(token, ts, note, author, lead_id) VALUES(?, ?, ?, ?, ?)').run(c.token, Date.now(), c.note, c.author, c.leadId);
+  addCallback(c: { token: string; note: string; author: string; leadId: number | null; serve?: string | null; contentType?: string | null }) {
+    this.db.prepare('INSERT INTO callbacks(token, ts, note, author, lead_id, serve, content_type) VALUES(?, ?, ?, ?, ?, ?, ?)').run(c.token, Date.now(), c.note, c.author, c.leadId, c.serve ?? null, c.contentType ?? null);
   }
-  getCallback(token: string): { token: string; ts: number; note: string; author: string } | null {
-    return (this.db.prepare('SELECT token, ts, note, author FROM callbacks WHERE token = ?').get(token) as any) ?? null;
+  getCallback(token: string): { token: string; ts: number; note: string; author: string; serve: string | null; contentType: string | null } | null {
+    return (this.db.prepare('SELECT token, ts, note, author, serve, content_type AS contentType FROM callbacks WHERE token = ?').get(token) as any) ?? null;
   }
-  listCallbacks(): { token: string; ts: number; note: string; author: string; hits: number }[] {
-    return this.db.prepare('SELECT c.token, c.ts, c.note, c.author, (SELECT count(*) FROM callback_hits h WHERE h.token = c.token) AS hits FROM callbacks c ORDER BY c.ts DESC LIMIT 200').all() as any;
+  removeCallback(token: string) {
+    this.db.prepare('DELETE FROM callback_hits WHERE token = ?').run(token);
+    this.db.prepare('DELETE FROM callbacks WHERE token = ?').run(token);
+  }
+  /** Recorded requests that carried a callback address, oldest first. */
+  requestsCarrying(token: string): number[] {
+    return (this.db.prepare(`SELECT rowid FROM requests_fts WHERE requests_fts MATCH ? ORDER BY rowid LIMIT 8`).all(`{url req} : "${token}"`) as { rowid: number }[]).map((r) => r.rowid);
+  }
+  listCallbacks(): { token: string; ts: number; note: string; author: string; hits: number; serve: string | null }[] {
+    return this.db.prepare('SELECT c.token, c.ts, c.note, c.author, c.serve, (SELECT count(*) FROM callback_hits h WHERE h.token = c.token) AS hits FROM callbacks c ORDER BY c.ts DESC LIMIT 200').all() as any;
   }
   addCallbackHit(h: { token: string; method: string; path: string; remote: string; headers: [string, string][]; body: string }) {
     this.db.prepare('INSERT INTO callback_hits(ts, token, method, path, remote, headers, body) VALUES(?, ?, ?, ?, ?, ?, ?)').run(Date.now(), h.token, h.method, h.path, h.remote, JSON.stringify(h.headers), h.body);
@@ -275,10 +283,18 @@ export class Store {
       : this.db.prepare('SELECT * FROM callback_hits ORDER BY id DESC LIMIT ?').all(limit);
     return (rows as any[]).map((r) => ({ ...r, headers: JSON.parse(r.headers) }));
   }
-  /** Endpoints that look like an AI feature: a streamed reply, or a POST to a path named like one. */
+  /**
+   * Endpoints that look like an AI feature. A POST counts when its path is named like one, when it sends a chat-shaped body
+   * (messages with roles, or a prompt), or when the reply comes in pieces. A GET counts only when its path is named like one and the reply is a stream:
+   * a plain event stream is more often notifications.
+   */
   aiPaths(): { host: string; port: number; path: string }[] {
-    return this.db.prepare(`SELECT DISTINCT host, port, path FROM requests WHERE mime LIKE '%event-stream%' OR (method = 'POST' AND (
-      path LIKE '%chat%' OR path LIKE '%completion%' OR path LIKE '%assistant%' OR path LIKE '%copilot%' OR path LIKE '%/ask%' OR path LIKE '%llm%' OR path LIKE '%/ai/%' OR path LIKE '%/ai' OR path LIKE '%prompt%' OR path LIKE '%summar%')) LIMIT 500`).all() as any;
+    const named = "(path LIKE '%chat%' OR path LIKE '%completion%' OR path LIKE '%assistant%' OR path LIKE '%copilot%' OR path LIKE '%/ask%' OR path LIKE '%llm%' OR path LIKE '%/ai/%' OR path LIKE '%/ai' OR path LIKE '%prompt%' OR path LIKE '%generate%' OR path LIKE '%/agent%' OR path LIKE '%/v1/messages%' OR path LIKE '%/v1/responses%')";
+    const stream = "(mime LIKE '%event-stream%' OR mime LIKE '%ndjson%' OR mime LIKE '%jsonl%')";
+    const rows = this.db.prepare(`SELECT DISTINCT host, port, path FROM requests WHERE (method = 'POST' AND (${named} OR ${stream}
+      OR id IN (SELECT rowid FROM requests_fts WHERE requests_fts MATCH 'req : ("messages" AND "role" AND "content") OR req : "prompt"')))
+      OR (method = 'GET' AND ${named} AND ${stream}) LIMIT 500`).all() as { host: string; port: number; path: string }[];
+    return rows.map((r) => ({ ...r, path: r.path.split('?')[0] }));
   }
   /** Labels requests as sent by a test user. A request that already has a user keeps it. */
   tagIdentity(ids: number[], name: string) {

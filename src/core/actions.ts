@@ -9,7 +9,7 @@ import { inScope, SAFE_METHODS } from './scope.js';
 import { endpointOf } from './leads.js';
 import { authHeadersOf, buildReplay, findObjectIds, judge, type Verdict } from './accessTester.js';
 import { signInUser } from './actions3.js';
-import { assembleStream, isStream } from './aiPack.js';
+import { assembledReply, isStream } from './aiPack.js';
 import { makeJwt, DECODER_OPS, diffLines, peel, transform } from './decoder.js';
 
 const targetSchema = z.object({ scheme: z.enum(['http', 'https']), host: z.string().min(1), port: z.number().int().min(1).max(65535) });
@@ -35,8 +35,10 @@ export function viewRequest(r: RequestRecord, maxBody = 200_000) {
   const response = r.status === null
     ? ''
     : headText(`HTTP/1.1 ${r.status}`, respHeaders) + '\r\n\r\n' + bodyText(respBody, r.mime, maxBody);
-  const stream = r.status !== null && isStream(r) ? assembleStream(respBody.toString('utf8')) : '';
-  return { ...summary, url: urlOfRecord(r), request, response: stream ? `${response}\r\n\r\n--- The streamed reply, put together ---\r\n${stream.slice(0, maxBody)}` : response };
+  // What an assistant said, as the user would read it: a stream or WebSocket messages joined up, or the text out of a JSON reply.
+  const reply = r.status !== null ? assembledReply(r).slice(0, maxBody) : '';
+  const pieces = reply && (r.status === 101 || isStream(r));
+  return { ...summary, url: urlOfRecord(r), request, reply, response: pieces ? `${response}\r\n\r\n--- The streamed reply, put together ---\r\n${reply}` : response };
 }
 
 const tabView = (t: SenderTab) => {
@@ -406,23 +408,37 @@ export function registerActions(e: Engine) {
     name: 'access.adoptSession', tool: 'access', effect: 'draft',
     schema: z.object({
       name: z.string().min(1).max(60).transform((s) => s.replace(/[^\w -]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) || 'User').describe('The test user to create or update, such as "erin". Letters, digits, spaces and dashes.'),
-      requestId: z.number().int().describe('A recorded request that was sent as this user. Its cookies and authorization headers become the user\'s session.'),
+      requestId: z.number().int().describe('A recorded request that was sent as this user: its cookies and authorization headers become the user\'s session. Or the request that signed them in: the session its reply set (a cookie, or a token in the JSON) is taken, and the sign-in is remembered so it can be repeated.'),
       markers: z.array(z.string().min(3)).max(10).optional().describe('Strings only this user owns, such as their email, as seen in their own responses. A finding is confirmed when the other user receives one.'),
     }),
     description: 'Make a test user for the Access Tester from a request already recorded as that user, so a two-user replay can run without the tester setting it up. The session is copied inside the app; you never see or type it. Does not sign anyone in.',
     run: (e, p) => {
       const r = e.store.getRequest(p.requestId);
       if (!r) throw new Error(`No request ${p.requestId}`);
-      const auth = authHeadersOf(r.reqHeaders);
-      if (!Object.keys(auth).length) throw new BlockedError(`Request ${p.requestId} carries no cookie or authorization header, so there is no session to adopt.`);
+      let auth = authHeadersOf(r.reqHeaders);
+      let signIn: Identity['signIn'];
+      if (!Object.keys(auth).length) {
+        // A sign-in request: the session is in what came back.
+        const jar = r.respHeaders.filter(([k]) => k.toLowerCase() === 'set-cookie').map(([, v]) => v.split(';')[0].trim()).filter((c) => c.indexOf('=') > 0);
+        if (jar.length) { auth = { cookie: jar.join('; ') }; signIn = { steps: [r.id], scheme: 'Bearer' }; }
+        else {
+          let body: unknown = null;
+          try { body = JSON.parse(r.respBody.toString('utf8')); } catch { /* not JSON */ }
+          const field = ['token', 'access_token', 'accessToken', 'jwt', 'id_token', 'data.token', 'data.access_token', 'data.accessToken', 'session.token']
+            .find((path) => { const v = path.split('.').reduce<unknown>((o, k) => (o as Record<string, unknown> | null)?.[k], body); return typeof v === 'string' && v.length >= 8; });
+          if (field) { auth = { authorization: `Bearer ${field.split('.').reduce<unknown>((o, k) => (o as Record<string, unknown>)[k], body)}` }; signIn = { steps: [r.id], tokenField: field, scheme: 'Bearer' }; }
+        }
+      }
+      if (!Object.keys(auth).length) throw new BlockedError(`Request ${p.requestId} carries no cookie or authorization header, and its reply set no cookie and returned no token, so there is no session to adopt.`);
       const ids = { ...e.identities } as Record<string, Identity>;
       const prev = ids[p.name] ?? { markers: [], auth: {} };
-      ids[p.name] = { ...prev, markers: p.markers ?? prev.markers, auth: { ...prev.auth, [hostKey(r)]: auth }, at: { ...(prev.at ?? {}), [hostKey(r)]: r.ts } };
+      ids[p.name] = { ...prev, markers: p.markers ?? prev.markers, auth: { ...prev.auth, [hostKey(r)]: auth }, at: { ...(prev.at ?? {}), [hostKey(r)]: r.ts }, ...(signIn ? { signIn } : {}) };
+      if (signIn) e.store.tagIdentity([r.id], p.name);
       // Earlier requests sent with this same session are this user's too.
       const same = JSON.stringify(auth);
       e.store.tagIdentity(e.store.listRequests({ host: r.host, limit: 1000 }).filter((s) => s.port === r.port && !s.identity)
         .filter((s) => JSON.stringify(authHeadersOf(e.store.getRequest(s.id)!.reqHeaders)) === same).map((s) => s.id), p.name);
-      return { result: { name: p.name, host: r.host, headers: Object.keys(auth), markers: ids[p.name].markers }, undo: kvSetting(e, 'identities', ids, 'access'), detail: `${p.name} from request ${p.requestId}` };
+      return { result: { name: p.name, host: r.host, headers: Object.keys(auth), markers: ids[p.name].markers, ...(signIn ? { signInSaved: true } : {}) }, undo: kvSetting(e, 'identities', ids, 'access'), detail: `${p.name} from request ${p.requestId}` };
     },
   });
   e.define({
@@ -586,7 +602,7 @@ export function registerActions(e: Engine) {
         evidence: { labels: ['The request, and the page that echoed it'], markersFound: [hit[1]], param: hit[0] },
         requestIds: [r.id], leadId: ctx.leadId,
       });
-      if (ctx.leadId) e.store.creditRequests(ctx.leadId, [r.id], true);
+      e.placeFinding(id, [r.id], ctx.leadId, actor);
       e.changed('findings', 'leads');
       return { result: e.store.getFinding(id), detail: `finding ${id}` };
     },
@@ -623,7 +639,7 @@ export function registerActions(e: Engine) {
         evidence: { labels: ['The request, and what came back'], markersFound: [hit.seen] },
         requestIds: [r.id], leadId: ctx.leadId,
       });
-      if (ctx.leadId) e.store.creditRequests(ctx.leadId, [r.id], true);
+      e.placeFinding(id, [r.id], ctx.leadId, actor);
       e.changed('findings', 'leads');
       return { result: e.store.getFinding(id), detail: `finding ${id}` };
     },

@@ -71,6 +71,20 @@ code { font-family: var(--mono); font-size: 12.5px; }
 .cb-top { flex: none; }
 .cb-top .pane-body { padding: 12px 14px; gap: 10px; }
 .cb-top .pane-body p { margin: 0; }
+.cb-top .row { align-items: center; }
+.cb-serve { width: 100%; resize: vertical; }
+.http.reply { word-break: normal; overflow-wrap: anywhere; font-family: inherit; font-size: 13.5px; line-height: 1.6; }
+.cb-list { flex: 0 0 440px; }
+.cb-list .pane-body, .cb-list + .pane .pane-body { overflow: auto; }
+.cb-list .t th { width: 100%; }
+.cb-list .t th > div + div { margin-top: 3px; }
+.cb-list .t a { cursor: pointer; text-decoration: underline; }
+.cb-list .cb-n { white-space: nowrap; text-align: right; }
+.cb-list .cb-act { white-space: nowrap; padding-left: 0; }
+.t tbody tr.sel { background: var(--panel2); box-shadow: inset 3px 0 0 var(--accent); }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.seg button { font: inherit; font-size: 12px; padding: 3px 10px; background: transparent; border: 0; color: var(--muted); cursor: pointer; }
+.seg button.on { background: var(--panel2); color: var(--text); font-weight: 600; }
 .gbar-right { display: flex; align-items: center; gap: 10px; }
 label.sev { display: flex; flex-direction: row; align-items: center; gap: 6px; flex: none; }
 label.sev select { min-height: 30px; }

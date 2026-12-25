@@ -27,6 +27,12 @@ const handler: http.RequestListener = (req, res) => {
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
     seen.push({ method: req.method!, url: req.url!, headers: req.headers, body: Buffer.concat(chunks).toString() });
+    if (req.url === '/stream') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"text":"Hel"}\n\n');
+      setTimeout(() => res.end('data: {"text":"lo"}\n\n'), 600);
+      return;
+    }
     res.writeHead(200, { 'content-type': 'text/plain', 'set-cookie': 'session=server-issued-session-value; HttpOnly' });
     res.end(`hello from ${req.url}`);
   });
@@ -108,6 +114,26 @@ describe('HTTPS interception', () => {
     await other.start(0);
     expect(other.status().caFingerprint).not.toBe(proxy.status().caFingerprint);
     await other.stop();
+  });
+});
+
+describe('streamed replies', () => {
+  it('passes a reply through as it arrives, and records it whole when it ends', async () => {
+    const first = await new Promise<{ ms: number; whole: Promise<string> }>((resolve, reject) => {
+      const t0 = Date.now();
+      const req = http.get({ host: '127.0.0.1', port: proxyPort, path: `http://127.0.0.1:${plainPort}/stream`, headers: { host: `127.0.0.1:${plainPort}` } }, (res) => {
+        let text = '';
+        const whole = new Promise<string>((done) => res.on('end', () => done(text)));
+        res.on('data', (c) => { text += c; resolve({ ms: Date.now() - t0, whole }); });
+      });
+      req.on('error', reject);
+    });
+    // The stream takes 600 ms to finish. Its first piece must not wait for that.
+    expect(first.ms).toBeLessThan(400);
+    expect(await first.whole).toContain('"lo"');
+    await until(async () => ((await engine.dispatch(TESTER, 'traffic.list', { search: '/stream' })).result as any[])[0]?.status === 200);
+    const row = ((await engine.dispatch(TESTER, 'traffic.list', { search: '/stream' })).result as any[])[0];
+    expect(((await engine.dispatch(TESTER, 'traffic.get', { id: row.id })).result as any).reply).toBe('Hello');
   });
 });
 

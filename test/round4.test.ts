@@ -188,4 +188,32 @@ describe('agent tools', () => {
     const home = (await once('GET /go?u=/thread')).result as any;
     expect((await engine.dispatch(AGENT, 'findings.proveRedirect', { requestId: home.id }, { reason: 'prove' })).status).toBe('blocked');
   });
+  it('retests a finding and says whether it is still there', async () => {
+    const stored = engine.store.listFindings().find((x) => x.kind === 'stored')!;
+    const before = posts.length;
+    const still = (await engine.dispatch(TESTER, 'findings.retest', { id: stored.id })).result as any;
+    expect(still.result).toBe('still there');
+    expect(posts.length).toBe(before);
+    posts.length = 0;
+    const fixed = (await engine.dispatch(AGENT, 'findings.retest', { id: stored.id }, { reason: 'after the fix' })).result as any;
+    expect(fixed.result).toBe('fixed');
+    expect(engine.store.getFinding(stored.id)!.status).toBe('confirmed');
+    expect((engine.store.getFinding(stored.id)!.evidence as any).retests).toHaveLength(2);
+  });
+  it('writes a report with commands to reproduce, without sessions', async () => {
+    const note = (await once('GET /note', { as: 'dana' })).result as any;
+    const byHand = await engine.dispatch(TESTER, 'findings.annotate', { id: engine.store.listFindings().find((x) => x.kind === 'redirect')!.id, severity: 'info', notes: 'Used in the password reset mail.' });
+    expect(byHand.status).toBe('ok');
+    expect((await engine.dispatch(AGENT, 'findings.annotate', { id: 1, severity: 'low' }, { reason: 'x' })).status).toBe('blocked');
+    const md = ((await engine.dispatch(AGENT, 'findings.report', {})).result as any).markdown as string;
+    expect(md).toMatch(/\| Info \| Open redirect/);
+    expect(md).toContain('Used in the password reset mail.');
+    expect(md).toContain('curl -i');
+    expect(md).toContain('Retested');
+    const { curlOf } = await import('../src/core/report.js');
+    const rec = engine.store.getRequest(note.id)!;
+    expect(curlOf(rec)).toContain('<session of dana>');
+    expect(curlOf(rec)).not.toMatch(/sid=s\d/);
+    expect(curlOf(rec, true)).toMatch(/sid=s\d/);
+  });
 });

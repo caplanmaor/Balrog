@@ -12,6 +12,7 @@ import {
 import { registerActions } from './actions.js';
 import { registerMoreActions } from './actions2.js';
 import { registerAgentTools } from './actions3.js';
+import { registerReportActions } from './report.js';
 
 export type Effect = 'read' | 'draft' | 'setting' | 'network' | 'control';
 
@@ -66,6 +67,7 @@ export class Engine extends EventEmitter {
     registerActions(this);
     registerMoreActions(this);
     registerAgentTools(this);
+    registerReportActions(this);
   }
 
   /** Closes the open project and opens another. Work in flight is stopped first; nothing carries over. */

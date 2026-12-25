@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { act, isAgent, useLive, type Nav } from '../api';
 import { Status, Verdict } from './shared';
+import { exportReport } from './Access';
 import { Icon, IconButton } from '../icons';
 
 interface Lead {
@@ -72,7 +73,9 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
       // Paths a lead only swept past stay off the graph: they are in the list, and would bury the leads here.
       if (probedOnly(e) && filter !== 'untested' && !q) continue;
       if (untested ? (filter !== 'all' && filter !== 'untested') || (q && !e.path.toLowerCase().includes(q)) : !mine.length) continue;
-      out.push({ key: `e:${e.path}`, title: e.path, code: true, endpoint: e, ...cap(mine), sub: probedOnly(e) ? `Probed · ${e.requests} request${e.requests === 1 ? '' : 's'}` : untested ? 'Not tested' : (() => { const sent = all.reduce((n, l) => n + l.requests, 0); return `${all.length} lead${all.length === 1 ? '' : 's'} · ${sent} request${sent === 1 ? '' : 's'}`; })() });
+      // With more than one host on the map the endpoint carries its host: the path is the title, the host goes on the second line.
+      const hostPart = e.path.startsWith('/') ? '' : e.path.slice(0, e.path.indexOf('/'));
+      out.push({ key: `e:${e.path}`, title: e.path.slice(hostPart.length), code: true, endpoint: e, ...cap(mine), sub: (hostPart ? `${hostPart} · ` : '') + (probedOnly(e) ? `Probed · ${e.requests} request${e.requests === 1 ? '' : 's'}` : untested ? 'Not tested' : (() => { const sent = all.reduce((n, l) => n + l.requests, 0); return `${all.length} lead${all.length === 1 ? '' : 's'} · ${sent} request${sent === 1 ? '' : 's'}`; })()) });
     }
     // Leads nobody has tied to an endpoint yet sit under the area they were filed in.
     const loose = new Map<string, Lead[]>();
@@ -131,7 +134,8 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
           </div>
           {loose.length > 0 && <a className="ref small" title="Findings from the Access Tester that are not attached to a lead" onClick={() => go({ tool: 'access', findingId: loose[0].id })}>{loose.length} finding{loose.length === 1 ? '' : 's'} not on the map</a>}
         </div>
-        <div>
+        <div className="gbar-right">
+          {(findings ?? []).some((f) => f.status === 'confirmed') && <button className="btn small" title="Save every confirmed finding as a Markdown report, with the commands to reproduce each one" onClick={() => { void exportReport(undefined, 'security-report'); }}>Export report</button>}
           <label htmlFor="find" className="sr">Find a lead or endpoint</label>
           <input id="find" type="search" placeholder="Find" value={find} onChange={(e) => setFind(e.target.value)} />
         </div>
@@ -369,14 +373,15 @@ function LeadDetail({ lead: l, close, go, say }: { lead: Lead; close: () => void
       </div>
       {requests.length ? (
         <table className="t fixed">
-          <thead><tr><th style={{ width: 64 }}>Req</th><th style={{ width: '38%' }}>Request</th><th style={{ width: 72 }}>Status</th><th style={{ width: 72 }}>By</th><th>Reason</th></tr></thead>
+          <thead><tr><th style={{ width: 64 }}>Req</th><th style={{ width: '38%' }}>Request</th><th style={{ width: 72 }}>Status</th><th style={{ width: 96 }}>By</th>{requests.some((r) => r.identity) && <th style={{ width: 96 }}>As</th>}<th>Reason</th></tr></thead>
           <tbody>
             {requests.slice(0, 60).map((r) => (
               <tr key={r.id} className="click" onClick={() => go({ tool: 'traffic', requestId: r.id })}>
                 <th scope="row" className="mono muted">{r.id}</th>
                 <td className="cut" title={`${r.method} ${r.path}`}><code>{r.method} {r.path}</code></td>
                 <td><Status code={r.status} error={r.error} /></td>
-                <td style={{ color: isAgent(r.author) ? 'var(--agent)' : 'var(--you)' }}>{isAgent(r.author) ? 'Agent' : 'You'}</td>
+                <td className="cut" title={r.author} style={{ color: isAgent(r.author) ? 'var(--agent)' : 'var(--you)' }}>{isAgent(r.author) ? (r.author === 'agent:built-in' ? 'Agent' : r.author.replace('agent:', '')) : 'You'}</td>
+                {requests.some((x) => x.identity) && <td className="cut" title={r.identity ? `Sent with ${r.identity}'s session` : 'No test user'}>{r.identity ?? ''}</td>}
                 <td className="cut" title={r.reason ?? ''} style={{ color: 'var(--text2)' }}>{r.reason ?? ''}</td>
               </tr>
             ))}

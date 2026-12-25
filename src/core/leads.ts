@@ -92,21 +92,25 @@ export function graphOf(store: Store, scope: Scope): GraphView {
   /** Paths where something answered other than "not found". A guessed path that does not exist is not an endpoint. */
   const exists = new Set<string>();
   // An endpoint a lead names, such as /v1/files/{id}, also covers traffic whose id did not look like one to us (/v1/files/att-9001).
-  const named = [...new Set(store.listLeads().map((l) => l.endpoint).filter((p): p is string => !!p && p.includes('{id}')))].map((p) => p.split('/'));
+  const named = [...new Set(store.listLeads().map((l) => l.endpoint).filter((p): p is string => !!p && p.includes('{id}')).map((p) => p.slice(p.indexOf('/'))))].map((p) => p.split('/'));
   const fold = (path: string) => {
     const parts = path.split('/');
     const t = named.find((n) => n.length === parts.length && n.every((seg, i) => seg === parts[i] || (seg === '{id}' && /\d/.test(parts[i]))));
     return t ? t.join('/') : path;
   };
+  const counts = store.pathCounts().filter((r) => !scoped || inScope(scope, `${r.scheme}://${r.host}:${r.port}${r.path}`));
+  const many = new Set(counts.map((r) => `${r.host}:${r.port}`)).size > 1;
+  const keyOf = (r: { host: string; port: number }, path: string) => (many ? `${r.host}:${r.port}${path}` : path);
+  const pathOf = (key: string) => key.slice(key.indexOf('/'));
   const at = (path: string) => {
     let e = byPath.get(path);
     if (!e) byPath.set(path, (e = { path, seen: 0, requests: 0, firstRequestId: null, leadIds: [] }));
     return e;
   };
-  for (const r of store.pathCounts()) {
-    if (scoped && !inScope(scope, `${r.scheme}://${r.host}:${r.port}${r.path}`)) continue;
-    const path = fold(endpointOf(r.path));
-    if (r.leadId === null && STATIC.test(path)) continue;
+  for (const r of counts) {
+    const bare = fold(endpointOf(r.path));
+    if (r.leadId === null && STATIC.test(bare)) continue;
+    const path = keyOf(r, bare);
     if (r.found) exists.add(path);
     const e = at(path);
     e.seen += r.n;
@@ -121,7 +125,11 @@ export function graphOf(store: Store, scope: Scope): GraphView {
   const leads = viewLeads(store).map((l) => {
     // Where the author put it wins; otherwise it sits on the endpoint most of its requests went to.
     const sent = [...(leadPaths.get(l.id) ?? [])].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
-    const endpoint = l.kind === 'lead' || l.endpoint || sent ? l.endpoint ?? sent : null;
+    // With more than one host, a lead that names only a path sits on the host its requests went to, or the first host that has that path.
+    const named0 = l.endpoint && many && l.endpoint.startsWith('/')
+      ? (sent && pathOf(sent) === l.endpoint ? sent : [...byPath.keys()].find((k) => pathOf(k) === l.endpoint) ?? l.endpoint)
+      : l.endpoint;
+    const endpoint = l.kind === 'lead' || named0 || sent ? named0 ?? sent : null;
     if (endpoint) at(endpoint).leadIds.push(l.id);
     return { ...l, endpoint };
   });

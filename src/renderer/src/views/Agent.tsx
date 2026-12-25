@@ -8,7 +8,22 @@ const REF = /\b(request|req|tab|finding|lead|attack)\s+#?(\d+)\b/gi;
 const SAFE = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 interface ChatItem { id: number; ts: number; role: 'tester' | 'agent' | 'action' | 'note'; text: string; action?: any }
-interface Step { key: number; who: 'You' | 'Agent' | 'Balrog'; ts: number; text: string; actions: ChatItem[] }
+interface Step { key: number; who: string; ts: number; text: string; actions: ChatItem[] }
+
+/** What agents connected from outside did, from the action log, as steps like the built-in agent's. Reads are left out. */
+function outsideSteps(log: any[], builtIn: string): Step[] {
+  const steps: Step[] = [];
+  let cur: Step | null = null;
+  for (const l of [...log].reverse()) {
+    if (l.author === `agent:${builtIn}` || !l.reason) continue;
+    const who = l.author.replace('agent:', '');
+    const m = /^(request|finding|tab) (\d+)/.exec(l.detail ?? '');
+    const item: ChatItem = { id: -l.id, ts: l.ts, role: 'action', text: l.outcome === 'ok' ? '' : l.detail ?? '', action: { name: l.action, reason: l.reason, status: l.outcome, leadId: l.leadId ?? undefined, ref: m ? { kind: m[1], id: Number(m[2]) } : undefined } };
+    if (!cur || cur.who !== who || l.ts - cur.actions[cur.actions.length - 1].ts > 90_000 || cur.actions.length >= 12) steps.push((cur = { key: -l.id, who, ts: l.ts, text: '', actions: [] }));
+    cur.actions.push(item);
+  }
+  return steps;
+}
 
 /** The chat as a list of steps: what the tester asked, and each thing the agent said together with what it then did. */
 function toSteps(chat: ChatItem[]): Step[] {
@@ -46,7 +61,7 @@ function describe(s: Step) {
   const sent = s.actions.filter((a) => a.action.ref?.kind === 'request').map((a) => a.action.ref.id as number);
   const bad = s.actions.some((a) => a.action.status === 'blocked' || a.action.status === 'error');
   const asks = s.actions.some((a) => a.action.status === 'needs_approval');
-  const title = s.text ? headline(s.text) : s.actions[0]?.action.reason ? headline(s.actions[0].action.reason) : `${s.actions.length} action${s.actions.length === 1 ? '' : 's'}: ${[...new Set(s.actions.map((a) => actionLabel(a.action.name)))].slice(0, 3).join(', ')}`;
+  const title = s.text ? headline(s.text) : s.actions[0]?.action.reason ? headline(s.actions[0].action.reason) + (s.actions.length > 1 ? ` (+${s.actions.length - 1} more)` : '') : `${s.actions.length} action${s.actions.length === 1 ? '' : 's'}: ${[...new Set(s.actions.map((a) => actionLabel(a.action.name)))].slice(0, 3).join(', ')}`;
   const meta = sent.length ? `req ${Math.min(...sent)}${sent.length > 1 ? `\u2013${Math.max(...sent)}` : ''}` : time(s.ts).slice(0, 5);
   const dot = s.who === 'You' ? 'var(--accent)' : s.who === 'Balrog' ? 'var(--faint)' : bad ? 'var(--err-dot)' : asks ? 'var(--warn-dot)' : sent.length ? 'var(--ok-dot)' : '#B9A6EA';
   const leadId: number | undefined = s.actions.find((a) => a.action.leadId)?.action.leadId ?? (s.text.match(/\blead\s+#?(\d+)/i) ? Number(s.text.match(/\blead\s+#?(\d+)/i)![1]) : undefined);
@@ -62,7 +77,8 @@ export function AgentView({ go }: ViewProps) {
   const [open, setOpen] = useState<Record<number, boolean>>({});
   const [waiting, setWaiting] = useState(0);
   const end = useRef<HTMLDivElement>(null);
-  const steps = useMemo(() => toSteps(chat ?? []), [chat]);
+  const [log] = useLive<any[]>(() => act('history.list', { author: 'agent', limit: 400 }), ['history', 'traffic', 'leads', 'findings', 'sender', 'bulk', 'access', 'approvals']);
+  const steps = useMemo(() => [...toSteps(chat ?? []), ...outsideSteps(log ?? [], 'built-in')].sort((a, b) => a.ts - b.ts), [chat, log]);
   useEffect(() => { end.current?.scrollIntoView({ block: 'end' }); }, [steps.length, steps.at(-1)?.actions.length]);
 
   // The agent's latest closing message is its conclusion so far. Until it has finished a turn, there is none.
@@ -183,7 +199,7 @@ export function AgentView({ go }: ViewProps) {
                   {isOpen && s.text
                     ? <span className="stitle open" onClick={(e) => { if ((e.target as HTMLElement).closest('a')) e.stopPropagation(); }}>{linked(firstLine(s.text).replace(/[:.]$/, ''))}</span>
                     : <span className="stitle">{d.title}</span>}
-                  <span className="who" style={{ color: s.who === 'Agent' ? 'var(--agent)' : s.who === 'You' ? 'var(--you)' : 'var(--muted)' }}>{s.who}</span>
+                  <span className="who" style={{ color: s.who === 'You' ? 'var(--you)' : s.who === 'Balrog' ? 'var(--muted)' : 'var(--agent)' }} title={s.who === 'Agent' || s.who === 'You' || s.who === 'Balrog' ? undefined : `${s.who}, an agent connected from outside`}>{s.who}</span>
                   <span className="meta mono">{d.meta}</span>
                 </button>
                 {isOpen && (
@@ -193,7 +209,7 @@ export function AgentView({ go }: ViewProps) {
                       <div key={a.id} className={`sact ${a.action.status}`}>
                         <span className="alabel" title={a.action.name}>{actionLabel(a.action.name)}</span>{a.action.reason ? ` ${a.action.reason}` : ''}
                         {a.action.status !== 'ok' && <span className="outcome"> {a.action.status.replace('_', ' ')}{a.text ? `: ${a.text}` : ''}</span>}
-                        {a.action.ref && a.action.ref.kind !== 'approval' && <a className="ref" onClick={() => openRef(a.action.ref)}> open {a.action.ref.kind} {a.action.ref.id}</a>}
+                        {a.action.ref && a.action.ref.kind !== 'approval' && <> <a className="ref" onClick={() => openRef(a.action.ref)}>open {a.action.ref.kind} {a.action.ref.id}</a></>}
                       </div>
                     ))}
                     {d.leadId !== undefined && <button className="btn small" style={{ color: 'var(--accent-ink)' }} onClick={() => setFocus(d.leadId!)}>Show in graph</button>}
@@ -269,8 +285,8 @@ function Waiting({ go, running, auto, onCount }: { go: (n: Nav) => void; running
         <div key={`a${a.id}`} className="ask">
           <div className="ask-head">Needs your approval<div className="tags"><span className="chip warn">{/out of scope/.test(a.why) ? 'Reaches outside scope' : /sensitive/.test(a.why) ? 'Sensitive' : 'Changes data'}</span></div></div>
           <div className="what">
-            <Author author={a.author} /> wants to {a.ask ? <><b className="mono">{a.ask.what}</b> on {a.ask.host}</> : <b>use {a.action}</b>}{a.reason ? <>, to {a.reason.replace(/^to /i, '')}</> : ''}.
-            {a.ask && <> <a className="ref" onClick={() => go({ tool: a.ask.open.kind === 'tab' ? 'sender' : 'bulk', tabId: a.ask.open.id })}>See the full request</a></>}
+            <Author author={a.author} /> wants to {a.ask ? <><b className="mono">{a.ask.what}</b> on {a.ask.host}</> : <b>use {a.action}</b>}{a.reason ? <>. Its reason: {a.reason.replace(/[.]$/, '')}</> : ''}.
+            {a.ask?.open && <> <a className="ref" onClick={() => go({ tool: a.ask.open.kind === 'tab' ? 'sender' : 'bulk', tabId: a.ask.open.id })}>See the full request</a></>}
             <br /><span className="warn-text">Why it asks: {a.why}.</span>
           </div>
           <div className="btns">

@@ -85,6 +85,13 @@ async function main() {
     'agent.stop': () => agent.stop(),
     'agent.clear': () => agent.clear(),
     showCaCert: () => shell.showItemInFolder(proxy.caCertPath()),
+    /** Saves a report where the tester chooses. Returns the path, or null when they cancel. */
+    'report.save': async (markdown: string, name: string) => {
+      const r = await dialog.showSaveDialog(win!, { title: 'Save the report', defaultPath: `${String(name).replace(/[^\w.-]+/g, '-').slice(0, 60) || 'report'}.md`, filters: [{ name: 'Markdown', extensions: ['md'] }] });
+      if (r.canceled || !r.filePath) return null;
+      fs.writeFileSync(r.filePath, String(markdown), 'utf8');
+      return r.filePath;
+    },
     'source.pick': async () => {
       const r = await dialog.showOpenDialog(win!, { title: 'Source code for the agent to read', properties: ['openDirectory'] });
       if (r.canceled || !r.filePaths[0]) return null;

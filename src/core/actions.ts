@@ -734,12 +734,14 @@ export function registerActions(e: Engine) {
     run: (e, p) => ({
       result: e.store.listApprovals(p.status).map((a) => {
         // What exactly is being asked for, so the tester approves a request and not an action name.
-        const params = a.params as { tabId?: number; id?: number };
+        const params = a.params as { tabId?: number; id?: number; raw?: string; path?: string; target?: { host: string; port: number } };
         const tab = a.action === 'sender.send' && params.tabId !== undefined ? e.store.getTab(params.tabId) : null;
         const attack = a.action === 'bulk.run' && params.id !== undefined ? e.store.getAttack(params.id) : null;
         const line = (raw: string) => raw.split(/\r?\n/)[0].replace(/\s+HTTP\/[\d.]+$/, '');
         const ask = tab ? { what: `send ${line(tab.raw)}`, host: `${tab.target.host}:${tab.target.port}`, open: { kind: 'tab', id: tab.id } }
           : attack ? { what: `run "${attack.title}" (${line(attack.raw)}, many times)`, host: `${attack.target.host}:${attack.target.port}`, open: { kind: 'attack', id: attack.id } }
+          : a.action === 'sender.request' && params.raw && params.target ? { what: `send ${line(params.raw)}`, host: `${params.target.host}:${params.target.port}`, open: null }
+          : a.action === 'websocket.exchange' && params.target ? { what: `open a WebSocket to ${params.path ?? '/'}`, host: `${params.target.host}:${params.target.port}`, open: null }
           : null;
         return { ...a, ask };
       }),

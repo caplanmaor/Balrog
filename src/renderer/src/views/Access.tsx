@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { act, hostOf, toast, useLive } from '../api';
+import { act, app, hostOf, time, toast, useLive } from '../api';
 import type { ViewProps } from '../App';
 import { HttpText, Pane, Verdict } from './shared';
 
@@ -60,10 +60,13 @@ export function AccessView({ nav, go }: ViewProps) {
             {names.map((n) => {
               const id = ids?.find((i) => i.name === n);
               const hosts = id ? Object.keys(id.hosts) : [];
+              const seen = Math.max(0, ...Object.values((id?.seenAt ?? {}) as Record<string, number>));
+              const mins = seen ? Math.round((Date.now() - seen) / 60_000) : null;
               return (
                 <div key={n} className="idcard">
                   <strong>{n}</strong>
                   <div className="muted small">{hosts.length ? `Signed in to ${hosts.slice(0, 3).join(', ')}${hosts.length > 3 ? ` +${hosts.length - 3}` : ''}` : 'Not signed in anywhere yet'}</div>
+                  {hosts.length > 0 && mins !== null && <div className="muted small" title="Sessions run out. If replays come back skipped, sign in again.">Session from {mins < 1 ? 'just now' : mins < 90 ? `${mins} min ago` : `${Math.round(mins / 60)} h ago`}{id?.canSignInAgain ? ' · signs in again on its own' : ''}</div>}
                   <button className="btn small" onClick={() => open(n)}>Open browser</button>
                 </div>
               );
@@ -127,25 +130,51 @@ function Markers({ name, markers }: { name: string; markers: string[] }) {
   return <label className="grow">Only {name} should see <input className="wide" value={text} placeholder="alice@example.com, 4111-account-number" onChange={(e) => setText(e.target.value)} onBlur={save} onKeyDown={(e) => e.key === 'Enter' && save()} /></label>;
 }
 
+/** Saves a report of the given findings, or of every confirmed one, to a file the tester picks. */
+export async function exportReport(ids: number[] | undefined, name: string) {
+  const r = await act('findings.report', ids ? { ids } : {});
+  const where = await app('report.save', r.markdown, name);
+  if (where) toast(`Report saved to ${where}`);
+}
+
+function Notes({ id, notes }: { id: number; notes: string }) {
+  const [text, setText] = useState(notes);
+  const save = () => { if (text !== notes) act('findings.annotate', { id, notes: text }).catch(() => {}); };
+  return <textarea className="notes" rows={2} value={text} placeholder="Your notes: impact, who to tell, how to fix. They go in the report." onChange={(e) => setText(e.target.value)} onBlur={save} />;
+}
+
 function FindingView({ id, back, go }: { id: number; back: () => void; go: ViewProps['go'] }) {
   const [f] = useLive<any>(() => act('findings.get', { id }), ['findings'], [id]);
+  const [busy, setBusy] = useState(false);
   if (!f) return <div className="empty">Loading...</div>;
+  const last = f.evidence.retests?.[f.evidence.retests.length - 1];
+  const severity: string = f.evidence.severity ?? ({ idor: 'high', stored: 'high', exposure: 'high', reflection: 'medium', redirect: 'low' } as Record<string, string>)[f.kind] ?? 'medium';
+  const retest = () => { setBusy(true); act('findings.retest', { id }).then((r) => toast(`Retest: ${r.result}. ${r.why}`)).catch((e) => toast(String(e.message ?? e))).finally(() => setBusy(false)); };
+  const exportIt = () => exportReport([id], f.title);
+  const copyCurl = (requestId: number) => act('findings.curl', { requestId }).then((r) => navigator.clipboard.writeText(r.curl)).then(() => toast('Copied as a curl command. It holds the real session, so mind where you paste it.')).catch(() => toast('Could not copy.'));
   const labels: string[] = f.evidence.labels ?? [`As ${f.evidence.owner} (owner)`, `As ${f.evidence.other}`, 'Signed out'];
   return (
     <div className="stack">
       <div className="toolbar">
         <button className="btn small" onClick={back}>Back</button>
         <Verdict v={f.status} /><strong className="grow ellipsis">{f.title}</strong>
+        <label className="small muted sev" title={f.evidence.severity ? 'Severity, as you set it' : 'Suggested from the kind of finding. Change it if you see it differently.'}>Severity{' '}
+          <select value={severity} onChange={(e) => act('findings.annotate', { id, severity: e.target.value }).catch(() => {})}>{['critical', 'high', 'medium', 'low', 'info'].map((s) => <option key={s} value={s}>{s[0].toUpperCase() + s.slice(1)}</option>)}</select>
+        </label>
+        {f.kind !== 'by-hand' && <button className="btn small" disabled={busy} onClick={retest} title="Send the same requests again and check whether the proof is still there, for example after a fix">{busy ? 'Retesting...' : 'Retest'}</button>}
+        <button className="btn small" onClick={exportIt}>Export</button>
       </div>
       <div className="proof">
         <div><strong>Proof.</strong> {f.proof}</div>
         {f.status === 'needs_review' && <div className="muted">Not confirmed: no fixed rule proved the data belongs to the owner. Check the responses yourself.</div>}
         {f.agentOpinion && <div className="opinion"><strong>Agent opinion, not proof.</strong> {f.agentOpinion}</div>}
+        {last && <div className={last.result === 'fixed' ? 'retest fixed' : last.result === 'still there' ? 'retest there' : 'retest'}><strong>Retested {time(last.ts)}: {last.result}.</strong> {last.why}</div>}
+        <Notes key={id} id={id} notes={f.evidence.notes ?? ''} />
       </div>
       <div className="split grow three">
         {f.requests.map((r: any, i: number) => (
           <Pane key={r.id} className="grow" title={<>{labels[i]} <span className="muted small">{r.status ?? r.error}</span></>}
-            actions={<a className="ref small" onClick={() => go({ tool: 'traffic', requestId: r.id })}>request {r.id}</a>}>
+            actions={<><a className="ref small" onClick={() => copyCurl(r.id)}>copy as curl</a> <a className="ref small" onClick={() => go({ tool: 'traffic', requestId: r.id })}>request {r.id}</a></>}>
             <HttpText text={r.request} />
             <div className="divider" />
             <HttpText text={mark(r.response, f.evidence.markersFound)} />

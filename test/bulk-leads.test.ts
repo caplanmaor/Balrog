@@ -312,8 +312,11 @@ describe('what counts as an endpoint', () => {
     };
     const lead = (await engine.dispatch(AGENT, 'leads.add', { title: 'Files by id', endpoint: '/v1/files/{id}' }, { reason: 'idea' })).result as any;
     await send('/v1/files/att-9001'); await send('/v1/guess-one'); await send('/v1/guess-two');
-    const g = graphOf(engine.store, { include: [], exclude: [] });
+    const g = graphOf(engine.store, { include: [{ host: '127.0.0.1', port: p3 }], exclude: [] });
     expect(g.endpoints.find((e) => e.path === '/v1/files/{id}')).toMatchObject({ seen: 1, leadIds: [lead.id] });
+    // With every host in view, the same path on two hosts is two endpoints, each named with its host.
+    const all = graphOf(engine.store, { include: [], exclude: [] });
+    expect(all.endpoints.find((e) => e.path === `127.0.0.1:${p3}/v1/files/{id}`)).toMatchObject({ seen: 1, leadIds: [lead.id] });
     expect(g.endpoints.some((e) => e.path.includes('att-9001') || e.path.includes('guess'))).toBe(false);
     await new Promise((r) => app.close(r));
   });

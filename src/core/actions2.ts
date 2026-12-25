@@ -231,15 +231,29 @@ export function registerMoreActions(e: Engine) {
       title: z.string().min(1).max(120), kind: z.enum(['area', 'lead', 'group']).default('lead'),
       parentId: z.number().int().nullable().default(null), note: z.string().max(2000).default(''),
       endpoint: z.string().max(300).nullable().default(null).describe('The path this lead concerns, with ids written as {id}, like /api/orders/{id}. It places the lead on the map before anything is sent.'),
+      requestIds: z.array(z.number().int()).max(200).default([]).describe('Requests already sent that led to this lead. They count as its testing.'),
     }),
     description: 'Add a lead to the research map: one idea to test, on one endpoint. Pass the returned id as `leadId` on the actions that test it. The map groups leads by endpoint, so do not add areas or groups to organise them.',
     run: (e, p, actor) => {
       if (p.parentId !== null && !e.store.getLead(p.parentId)) throw new Error(`No lead ${p.parentId}`);
       // Endpoints do the grouping now. An agent's node is always a lead, so nothing it works on can end up off the map.
       if (actor.kind === 'agent') p.kind = 'lead';
-      const lead = e.store.addLead({ ...p, endpoint: p.endpoint ? normalizeEndpoint(p.endpoint) : null, author: actorLabel(actor), placedByTester: actor.kind === 'tester' });
+      const { requestIds, ...fields } = p;
+      const lead = e.store.addLead({ ...fields, endpoint: p.endpoint ? normalizeEndpoint(p.endpoint) : null, author: actorLabel(actor), placedByTester: actor.kind === 'tester' });
+      if (requestIds.length) e.store.creditRequests(lead.id, requestIds);
       e.changed('leads');
       return { result: lead, detail: `lead ${lead.id}: ${lead.title}` };
+    },
+  });
+  e.define({
+    name: 'leads.credit', tool: 'agent', effect: 'draft',
+    schema: z.object({ leadId: z.number().int(), requestIds: z.array(z.number().int()).min(1).max(500) }),
+    description: 'Count requests that were already sent, such as rows of a Bulk Sender run or pages read before the lead existed, as testing of a lead. A request already counted for another lead stays there.',
+    run: (e, p) => {
+      if (!e.store.getLead(p.leadId)) throw new Error(`No lead ${p.leadId}`);
+      const n = e.store.creditRequests(p.leadId, p.requestIds);
+      e.changed('leads');
+      return { result: { counted: n }, detail: `${n} request${n === 1 ? '' : 's'} counted for lead ${p.leadId}` };
     },
   });
   e.define({
@@ -266,7 +280,7 @@ export function registerMoreActions(e: Engine) {
       if (p.endpoint !== undefined) lead.endpoint = p.endpoint ? normalizeEndpoint(p.endpoint) : null;
       if (p.claim !== undefined) {
         // A claim is about what ran. With nothing sent there is nothing to make a claim about.
-        if (p.claim && !(e.store.leadActivity().get(lead.id)?.requests)) throw new BlockedError('No request has been sent for this lead, so there is no evidence to describe yet. Send one with this leadId first.');
+        if (p.claim && !(e.store.leadActivity().get(lead.id)?.requests)) throw new BlockedError('No request has been sent for this lead, so there is no evidence to describe yet. Send one with this leadId, or count requests already sent with leads_credit.');
         lead.claim = p.claim || null;
       }
       if (actor.kind === 'tester' && (moving || renaming)) lead.placedByTester = true;

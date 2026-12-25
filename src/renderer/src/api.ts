@@ -103,3 +103,17 @@ export async function allowTargets(rules: { host: string; port?: number }[]) {
 
 export const time = (ts: number) => new Date(ts).toLocaleTimeString([], { hour12: false });
 export const isAgent = (author: string) => author.startsWith('agent:');
+/** A host as the tester thinks of it: with its port unless that is the usual one, so two local targets stay apart. */
+export const hostOf = (r: { host: string; port?: number; scheme?: string }) => (!r.port || r.port === (r.scheme === 'http' ? 80 : 443) || (!r.scheme && (r.port === 80 || r.port === 443)) ? r.host : `${r.host}:${r.port}`);
+const TOOL_NAMES: Record<string, string> = { sender: 'Request Sender', bulk: 'Bulk Sender', access: 'Access Tester', leads: 'Lead', findings: 'Finding', scope: 'Scope', task: 'Agent', traffic: 'Traffic', rules: 'Rule', intercept: 'Intercept', proxy: 'Proxy', browser: 'Browser', source: 'Source code', project: 'Project', history: 'History', approvals: 'Approval', decoder: 'Decoder', compare: 'Compare', sitemap: 'Site Map' };
+const ACTION_NAMES: Record<string, string> = {
+  'sender.send': 'Sent a request', 'sender.createTab': 'Opened a Request Sender tab', 'sender.updateTab': 'Edited a request', 'sender.closeTab': 'Closed a Request Sender tab', 'sender.setPins': 'Pinned fields',
+  'bulk.save': 'Set up a Bulk Sender run', 'bulk.run': 'Ran Bulk Sender', 'bulk.stop': 'Stopped Bulk Sender', 'bulk.remove': 'Removed a Bulk Sender run',
+  'access.run': 'Ran the Access Tester', 'access.adoptSession': 'Set up a test user', 'access.setIdentity': 'Edited a test user',
+  'leads.add': 'Added a lead', 'leads.update': 'Updated a lead', 'leads.stop': 'Stopped a lead', 'leads.reopen': 'Reopened a lead', 'leads.remove': 'Removed a lead', 'leads.credit': 'Counted requests for a lead', 'leads.link': 'Linked two leads', 'leads.attachFinding': 'Put a finding on a lead', 'leads.moveUp': 'Moved a lead',
+  'findings.proveReflection': 'Proved reflected input', 'findings.proveExposure': 'Proved an exposure', 'findings.confirmByHand': 'Confirmed by hand', 'findings.withdraw': 'Took back a confirmation', 'findings.setOpinion': 'Added an opinion',
+  'scope.set': 'Changed the scope', 'scope.setSensitive': 'Changed sensitive endpoints', 'task.setMode': 'Changed how the agent works', 'task.setLimits': 'Changed the limits', 'task.setDepth': 'Changed the depth', 'task.setConfirmChanges': 'Changed asking before changes', 'task.takeOver': 'Took over', 'task.handBack': 'Handed back',
+  'project.confirmPermission': 'Confirmed permission to test', 'project.setPassthrough': 'Changed hosts left alone', 'browser.open': 'Opened a browser', 'source.add': 'Added source code', 'source.remove': 'Removed source code', 'approvals.decide': 'Answered an approval', 'history.undo': 'Undid a change',
+};
+/** An action as the tester would say it. The internal name stays available as a tooltip. */
+export const actionLabel = (name: string) => ACTION_NAMES[name] ?? (() => { const [tool, verb = ''] = name.split('.'); return `${TOOL_NAMES[tool] ?? tool}: ${verb.replace(/([A-Z])/g, ' $1').toLowerCase()}`; })();

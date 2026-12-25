@@ -5,6 +5,14 @@ import { Author, HttpText, Pane } from './shared';
 
 const BLANK = 'GET / HTTP/1.1\nHost: example.com\nUser-Agent: balrog\nAccept: */*\nConnection: close\n\n';
 
+/** A tab nobody named is called after its request line, so ten of them can be told apart. */
+const tabName = (t: any): string => {
+  if (t.title && !/^(new )?request$/i.test(t.title)) return t.title;
+  const [method, path = '/'] = String(t.raw ?? '').split('\n')[0].trim().split(' ');
+  const short = path.split('?')[0];
+  return method ? `${method} ${short.length > 26 ? `\u2026${short.slice(-24)}` : short}` : t.title;
+};
+
 export function SenderView({ nav }: ViewProps) {
   const [tabs] = useLive<any[]>(() => act('sender.tabs'), ['sender']);
   const [active, setActive] = useState<number | null>(nav.tabId ?? null);
@@ -23,7 +31,7 @@ export function SenderView({ nav }: ViewProps) {
         {tabs?.map((t) => (
           <button key={t.id} className={t.id === active ? 'subtab active' : 'subtab'} onClick={() => setActive(t.id)} title={`tab ${t.id}`}>
             {isAgent(t.author) && <span className="spark" title={`Opened by ${t.author.slice(6)}`} />}
-            {t.group ? `${t.group} / ` : ''}{t.title}
+            {t.group ? `${t.group} / ` : ''}{tabName(t)}
             <span className="x" onClick={(e) => { e.stopPropagation(); act('sender.closeTab', { id: t.id }).catch(() => {}); }}>x</span>
           </button>
         ))}

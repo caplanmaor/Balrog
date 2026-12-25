@@ -266,7 +266,7 @@ describe('agent-first defaults', () => {
     const made = await engine.dispatch(AGENT, 'access.adoptSession', { name: 'User A', requestId: sent.id, markers: ['alice@example.test'] }, { reason: 'owner session' });
     expect(made.status).toBe('ok');
     expect(JSON.stringify(made.result)).not.toContain('alice-secret-value');
-    expect(engine.identities['User A'].auth['127.0.0.1'].cookie).toBe('sid=alice-secret-value');
+    expect(Object.entries(engine.identities['User A'].auth).find(([k]) => /^127\.0\.0\.1:\d+$/.test(k))![1].cookie).toBe('sid=alice-secret-value');
     expect(engine.identities['User A'].markers).toEqual(['alice@example.test']);
     const none = await engine.dispatch(AGENT, 'access.adoptSession', { name: 'User B', requestId: 1 }, { reason: 'no session here' });
     expect(none.status).toBe('blocked');

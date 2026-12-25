@@ -17,7 +17,10 @@ async function listenWithFallback(start: (port: number) => Promise<void>, prefer
 
 async function main() {
   installTlsCompat();
+  // Windows groups taskbar windows, and picks their icon, by this id. Without it the app shows as Electron.
+  if (process.platform === 'win32') app.setAppUserModelId('dev.balrog.app');
   await app.whenReady();
+  if (process.platform === 'darwin') app.dock?.setIcon(path.join(app.getAppPath(), 'resources', 'icon.png'));
   const dataDir = app.getPath('userData');
   const projects = new Projects(dataDir);
   const engine = new Engine(projects.pathOf(projects.open(projects.current.id).id));
@@ -116,6 +119,7 @@ async function main() {
 
   win = new BrowserWindow({
     width: 1440, height: 900, minWidth: 900, minHeight: 600, backgroundColor: '#F6F7F9', title: 'Balrog', autoHideMenuBar: true,
+    icon: path.join(app.getAppPath(), 'resources', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
     webPreferences: { preload: path.join(here, '../preload/index.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
   // The window shows only the app itself. Target content is never loaded here: it opens in the separate test browser.

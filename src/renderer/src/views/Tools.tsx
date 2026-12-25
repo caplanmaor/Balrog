@@ -1,16 +1,16 @@
 import { useState } from 'react';
-import { act, time, useLive } from '../api';
+import { act, actionLabel, time, useLive } from '../api';
 import type { ViewProps } from '../App';
 import { Author, Pane } from './shared';
 
 export function SiteMapView({ go }: ViewProps) {
-  const [rows] = useLive<any[]>(() => act('sitemap.get'), ['traffic']);
+  const [rows] = useLive<any[]>(() => act('sitemap.get'), ['traffic', 'scope']);
   const [scope, reload] = useLive<any>(() => act('scope.get'), ['scope']);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const hosts = new Map<string, any[]>();
   for (const r of rows ?? []) { const k = `${r.scheme}://${r.host}${[80, 443].includes(r.port) ? '' : ':' + r.port}`; hosts.set(k, [...(hosts.get(k) ?? []), r]); }
-  const scoped = (host: string) => scope?.scope.include.some((r: any) => r.host === host);
-  const addScope = (host: string) => act('scope.set', { include: [...scope.scope.include, { host }], exclude: scope.scope.exclude }).then(reload).catch(() => {});
+  // Whether a host is in scope is the engine's answer, the same one that decides what may be sent.
+  const addScope = (host: string, port: number) => act('scope.set', { include: [...scope.scope.include, { host, port }], exclude: scope.scope.exclude }).then(reload).catch(() => {});
   return (
     <Pane title="Site Map" className="fill">
       {!hosts.size && <div className="empty">Hosts and paths appear here as traffic is recorded.</div>}
@@ -21,11 +21,12 @@ export function SiteMapView({ go }: ViewProps) {
             <div className="tree-head" onClick={() => setOpen({ ...open, [origin]: !open[origin] })}>
               <span className="caret">{open[origin] ? '\u25be' : '\u25b8'}</span> <strong>{origin}</strong>
               <span className="muted small"> {paths.length} paths, {paths.reduce((n, p) => n + p.count, 0)} requests</span>
-              {scoped(host) ? <span className="chip ok">in scope</span> : <button className="btn small ghost" onClick={(e) => { e.stopPropagation(); addScope(host); }}>Add to scope</button>}
+              {paths[0].certificate && <span className="chip warn" title={`The server's certificate is not trusted (${paths[0].certificate}). Requests are still sent.`}>certificate not trusted</span>}
+              {paths.some((p) => p.inScope) ? <span className="chip ok">in scope</span> : <button className="btn small" onClick={(e) => { e.stopPropagation(); addScope(host, paths[0].port); }}>Add to scope</button>}
             </div>
             {open[origin] && paths.map((p) => (
               <div key={p.path} className="tree-row" onClick={() => go({ tool: 'traffic' })}>
-                <span className="mono">{p.path}</span> <span className="muted small">{p.methods} / {p.statuses ?? ''} / {p.count}</span>
+                <span className="mono grow">{p.path}</span><span className="muted small">{String(p.methods).split(',').join(' ')}</span><span className="muted small mono">{String(p.statuses ?? '').split(',').join(' ')}</span><span className="muted small">{p.count} request{p.count === 1 ? '' : 's'}</span>
               </div>
             ))}
           </div>
@@ -100,7 +101,7 @@ export function HistoryView({ go }: ViewProps) {
             {log?.map((l) => (
               <tr key={l.id} className={l.undone ? 'undone' : ''}>
                 <td className="muted">{l.id}</td><td className="muted">{time(l.ts)}</td><td><Author author={l.author} /></td>
-                <td className="mono"><a className="ref" onClick={() => go({ tool: l.tool === 'findings' ? 'access' : l.tool === 'scope' ? 'settings' : l.tool === 'history' ? 'history' : l.tool })}>{l.action}</a></td>
+                <td><a className="ref" title={l.action} onClick={() => go({ tool: l.tool === 'findings' ? 'access' : l.tool === 'scope' ? 'settings' : l.tool === 'history' ? 'history' : l.tool })}>{actionLabel(l.action)}</a></td>
                 <td><span className={`outcome-chip ${l.outcome}`}>{l.outcome.replace('_', ' ')}{l.approvalId ? ` (approval ${l.approvalId})` : ''}</span></td>
                 <td className="wrap small">{l.reason}</td><td className="wrap small muted">{l.detail}</td>
                 <td>{l.undoable ? <button className="btn small" onClick={() => act('history.undo', { logId: l.id }).catch(() => {})}>Undo</button> : l.undone ? <span className="muted small">undone</span> : null}</td>

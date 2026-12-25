@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { act, isAgent, useLive, type Nav } from '../api';
 import { Status, Verdict } from './shared';
+import { Icon, IconButton } from '../icons';
 
 interface Lead {
   id: number; parentId: number | null; kind: 'area' | 'lead' | 'group'; title: string; note: string; author: string; stopReason: string | null; claim: string | null;
-  endpoint: string | null; status: string; requests: number; actions: number; confirmed: number; needsReview: number; lastTs: number; ts: number;
+  endpoint: string | null; status: string; requests: number; actions: number; confirmed: number; byHand?: number; needsReview: number; lastTs: number; ts: number;
 }
 interface Endpoint { path: string; seen: number; requests: number; firstRequestId: number | null; leadIds: number[] }
 interface Graph { leads: Lead[]; endpoints: Endpoint[]; links: { a: number; b: number; note: string }[] }
@@ -14,7 +15,7 @@ type Filter = 'all' | 'confirmed' | 'active' | 'untested';
 /** How a lead reads on the map. "Evidence" is the author's claim about requests that ran; only a finding confirms. */
 function look(l: Lead): { cls: string; label: string; chip: string } {
   switch (l.status) {
-    case 'confirmed': return { cls: 'confirmed', label: 'Confirmed · proof attached', chip: 'Confirmed' };
+    case 'confirmed': return l.byHand && l.byHand === l.confirmed ? { cls: 'byhand', label: 'Confirmed by you', chip: 'Confirmed by you' } : { cls: 'confirmed', label: 'Confirmed · proof attached', chip: 'Confirmed' };
     case 'needs_review': return { cls: 'needs_review', label: 'Needs your review', chip: 'Needs review' };
     case 'active': return !l.requests ? { cls: 'prepared', label: 'Prepared · not sent', chip: 'Prepared, not sent' } : { cls: l.claim ? 'evidence' : 'active', label: l.claim ? 'Testing · evidence found' : 'Testing now', chip: l.claim ? 'Evidence found, not proven' : 'Testing now' };
     case 'tested': return l.claim ? { cls: 'evidence', label: 'Evidence found · not proven', chip: 'Evidence found, not proven' } : { cls: 'tested', label: 'Tested · nothing found', chip: 'Tested, nothing found' };
@@ -48,9 +49,10 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
 
   const leads = useMemo(() => (g?.leads ?? []).filter((l) => l.kind === 'lead' || l.requests > 0 || !!l.endpoint || !!l.claim), [g]);
   const byId = useMemo(() => new Map((g?.leads ?? []).map((l) => [l.id, l])), [g]);
-  const untestedEndpoints = (g?.endpoints ?? []).filter((e) => !e.leadIds.length);
+  const untestedEndpoints = (g?.endpoints ?? []).filter((e) => !e.leadIds.length && !e.requests);
+  const probedOnly = (e: Endpoint) => !e.leadIds.length && e.requests > 0;
   const counts = {
-    all: leads.length,
+    all: leads.length + (g?.endpoints ?? []).filter((e) => !e.leadIds.length).length,
     confirmed: leads.filter((l) => l.status === 'confirmed').length,
     active: leads.filter((l) => OPEN.has(l.status)).length,
     untested: untestedEndpoints.length + leads.filter((l) => UNTESTED.has(l.status)).length,
@@ -67,8 +69,10 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
       const all = e.leadIds.map((id) => byId.get(id)!).filter(Boolean);
       const mine = sort(all.filter(keep));
       const untested = !all.length;
+      // Paths a lead only swept past stay off the graph: they are in the list, and would bury the leads here.
+      if (probedOnly(e) && filter !== 'untested' && !q) continue;
       if (untested ? (filter !== 'all' && filter !== 'untested') || (q && !e.path.toLowerCase().includes(q)) : !mine.length) continue;
-      out.push({ key: `e:${e.path}`, title: e.path, code: true, endpoint: e, ...cap(mine), sub: untested ? 'Not tested' : `${all.length} lead${all.length === 1 ? '' : 's'} · ${e.requests} request${e.requests === 1 ? '' : 's'}` });
+      out.push({ key: `e:${e.path}`, title: e.path, code: true, endpoint: e, ...cap(mine), sub: probedOnly(e) ? `Probed · ${e.requests} request${e.requests === 1 ? '' : 's'}` : untested ? 'Not tested' : (() => { const sent = all.reduce((n, l) => n + l.requests, 0); return `${all.length} lead${all.length === 1 ? '' : 's'} · ${sent} request${sent === 1 ? '' : 's'}`; })() });
     }
     // Leads nobody has tied to an endpoint yet sit under the area they were filed in.
     const loose = new Map<string, Lead[]>();
@@ -180,7 +184,7 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
               </div>
               {layout.rows.map((r) => {
                 const b = r.b, e = b.endpoint;
-                const cls = ['gn', b.more ? 'more' : e && !e.leadIds.length ? 'untested' : '', e && selEndpoint?.path === e.path ? 'sel' : ''].join(' ');
+                const cls = ['gn', b.more ? 'more' : e && !e.leadIds.length && !e.requests ? 'untested' : '', e && selEndpoint?.path === e.path ? 'sel' : ''].join(' ');
                 const click = () => (b.more ? (setView('list'), setFilter(filter === 'all' ? 'untested' : filter)) : e ? select({ endpoint: e.path }) : b.leads[0] && select({ lead: b.leads[0].id }));
                 return (
                   <button key={b.key} className={cls} style={{ left: B.x, top: r.y, width: B.w, height: B.h }} onClick={click}>
@@ -230,7 +234,7 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
                   for (const l of leads.filter((x) => !x.endpoint)) rows.push({ key: `l${l.id}`, path: null, lead: l, e: null });
                   const shown = rows.filter((r) => {
                     const s = r.lead?.status;
-                    const pass = filter === 'all' || (filter === 'confirmed' ? s === 'confirmed' : filter === 'active' ? !!s && OPEN.has(s) : !r.lead || UNTESTED.has(s!));
+                    const pass = filter === 'all' || (filter === 'confirmed' ? s === 'confirmed' : filter === 'active' ? !!s && OPEN.has(s) : r.lead ? UNTESTED.has(s!) : !r.e?.requests);
                     return pass && (!q || (r.path ?? '').toLowerCase().includes(q) || (r.lead?.title ?? '').toLowerCase().includes(q));
                   }).sort((a, b) => (a.lead ? RANK[a.lead.status] : 8) - (b.lead ? RANK[b.lead.status] : 8));
                   if (!shown.length) return <tr><td colSpan={5} className="muted">Nothing matches this filter.</td></tr>;
@@ -239,9 +243,9 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
                     return (
                       <tr key={r.key} className="click" onClick={() => { select(r.lead ? { lead: r.lead.id } : { endpoint: r.path! }); }}>
                         <th scope="row">{r.path ? <code>{r.path}</code> : <span className="muted">No endpoint yet</span>}</th>
-                        <td>{r.lead ? <a className="ref">{r.lead.title}</a> : <span className="muted">No lead yet</span>}</td>
-                        <td><span className={`pill ${k?.cls ?? ''}`}>{k?.chip ?? 'Not tested'}</span></td>
-                        <td className="mono">{r.lead ? r.lead.requests : 0}</td>
+                        <td>{r.lead ? <a className="ref">{r.lead.title}</a> : <span className="muted">{r.e?.requests ? 'Swept by another lead' : 'No lead yet'}</span>}</td>
+                        <td><span className={`pill ${k?.cls ?? ''}`}>{k?.chip ?? (r.e?.requests ? 'Probed, nothing claimed' : 'Not tested')}</span></td>
+                        <td className="mono">{r.lead ? r.lead.requests : r.e?.requests ?? 0}</td>
                         <td style={{ color: r.lead && isAgent(r.lead.author) ? 'var(--agent)' : 'var(--you)' }}>{r.lead ? (isAgent(r.lead.author) ? 'Agent' : 'You') : ''}</td>
                       </tr>
                     );
@@ -258,15 +262,15 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
         <div className="gdetail">
           <div className="gd-main">
             <div><div className="small muted">Endpoint</div><h2 className="mono" style={{ fontSize: 15 }}>{selEndpoint.path}</h2></div>
-            <span className="pill">{selEndpoint.leadIds.length ? `${selEndpoint.leadIds.length} lead${selEndpoint.leadIds.length === 1 ? '' : 's'}` : 'Not tested'}</span>
+            <span className="pill">{selEndpoint.leadIds.length ? `${selEndpoint.leadIds.length} lead${selEndpoint.leadIds.length === 1 ? '' : 's'}` : selEndpoint.requests ? 'Probed, nothing claimed' : 'Not tested'}</span>
             <div className="sum">Recorded {selEndpoint.seen} time{selEndpoint.seen === 1 ? '' : 's'}{selEndpoint.firstRequestId ? <>, first in <a className="ref" onClick={() => go({ tool: 'traffic', requestId: selEndpoint.firstRequestId! })}>req {selEndpoint.firstRequestId}</a></> : ''}.</div>
             <button className="btn primary big" onClick={() => say(`Test the endpoint ${selEndpoint.path}. Add a lead for each idea with endpoint "${selEndpoint.path}", and pass its leadId on the requests you send.`)}>Ask the agent to test it</button>
           </div>
           <div className="gd-side">
-            <div className="gd-h"><h3>Leads here</h3><button className="xbtn" aria-label="Close details" onClick={() => select(null)}>×</button></div>
-            {!selEndpoint.leadIds.length && <div className="muted" style={{ padding: '8px 0' }}>No lead has sent a request here, so this endpoint does not count as tested.</div>}
+            <div className="gd-h"><h3>Leads here</h3><IconButton icon="close" label="Close details" onClick={() => select(null)} /></div>
+            {!selEndpoint.leadIds.length && <div className="muted" style={{ padding: '8px 0' }}>{selEndpoint.requests ? `A lead sent ${selEndpoint.requests} request${selEndpoint.requests === 1 ? '' : 's'} here while sweeping and claimed nothing. No lead is about this endpoint itself.` : 'No lead has sent a request here, so this endpoint does not count as tested.'}</div>}
             {selEndpoint.leadIds.map((id) => byId.get(id)).filter(Boolean).map((l) => (
-              <div key={l!.id} className="logline" style={{ padding: '8px 0' }} onClick={() => select({ lead: l!.id })}><a className="ref">{l!.title}</a> <span className={`pill ${look(l!).cls}`}>{look(l!).chip}</span></div>
+              <button key={l!.id} className="frow" onClick={() => select({ lead: l!.id })}><span className="grow">{l!.title}</span><span className={`pill ${look(l!).cls}`}>{look(l!).chip}</span></button>
             ))}
             <div className="inline-form" style={{ marginTop: 8 }}>
               <input className="grow" placeholder="Add your own lead for this endpoint" value={adding} onChange={(e) => setAdding(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && addLead()} />
@@ -281,7 +285,7 @@ export function ResearchMap({ go, focus, onFocus, say }: { go: (n: Nav) => void;
 
 function LeadDetail({ lead: l, close, go, say }: { lead: Lead; close: () => void; go: (n: Nav) => void; say: (text: string) => void }) {
   const [d] = useLive<any>(() => act('leads.detail', { id: l.id }), ['leads', 'traffic', 'findings', 'log'], [l.id]);
-  const [mode, setMode] = useState<'' | 'stop' | 'rename'>('');
+  const [mode, setMode] = useState<'' | 'stop' | 'rename' | 'confirm'>('');
   const [text, setText] = useState('');
   const k = look(l);
   const requests: any[] = d?.requests ?? [];
@@ -289,65 +293,97 @@ function LeadDetail({ lead: l, close, go, say }: { lead: Lead; close: () => void
   const deeper = () => say(`Go deeper on lead ${l.id} ("${l.title}"). Use leadId ${l.id} for the work.`);
   const prove = () => go({ tool: 'access', leadId: l.id, endpoint: l.endpoint ?? undefined });
 
-  const primary = l.status === 'confirmed' && findings[0] ? { label: 'Open the proof', run: () => go({ tool: 'access', findingId: findings[0].id }) }
-    : l.status === 'needs_review' && findings[0] ? { label: 'Review in Access Tester', run: () => go({ tool: 'access', findingId: findings[0].id }) }
-    : l.status === 'dead_end' || l.status === 'dropped' ? { label: 'Reopen lead', run: () => { act('leads.reopen', { id: l.id }).catch(() => {}); } }
+  const proof = findings.find((f) => f.kind !== 'by-hand') ?? null;
+  const mine = findings.find((f) => f.kind === 'by-hand') ?? null;
+  const stopped = l.stopReason !== null;
+  const primary = proof && l.status === 'confirmed' ? { label: 'Open the proof', run: () => go({ tool: 'access', findingId: proof.id }) }
+    : proof ? { label: 'Review the evidence', run: () => go({ tool: 'access', findingId: proof.id }) }
+    : stopped || mine ? null
     : l.requests ? { label: 'Prove with Access Tester', run: prove }
     : { label: 'Ask the agent to test it', run: deeper };
-  const summary = l.status === 'confirmed' ? (findings[0]?.proof ?? l.claim ?? l.note)
-    : l.stopReason !== null ? `${l.stopReason}\nKept with its reason, so nobody retests it by accident. Nothing found here is not the same as safe.`
-    : l.claim ? `${l.claim}\nThis is evidence, not proof. It is confirmed only once the two-user access test shows the owner's data in another user's response.`
+  const summary = mine && !proof ? `${mine.proof}\nYou confirmed this yourself. No fixed rule proved it.`
+    : l.status === 'confirmed' ? (proof?.proof ?? l.claim ?? l.note)
+    : stopped ? `${l.stopReason}\nKept with its reason, so nobody retests it by accident. Nothing found here is not the same as safe.`
+    : l.claim ? `${l.claim}\nThis is evidence, not proof yet. Open the requests to check it, then confirm it yourself, or let a fixed rule prove it.`
     : l.note || (l.requests ? 'Requests were sent and nothing has been claimed. That is not the same as safe.' : 'No request has been sent for this lead yet.');
   const submit = () => {
     const t = text.trim();
+    if (mode === 'confirm') { act('findings.confirmByHand', { leadId: l.id, note: t }).then(() => { setMode(''); setText(''); }).catch(() => {}); return; }
     if (!t) return;
     (mode === 'stop' ? act('leads.stop', { id: l.id, why: t }) : act('leads.update', { id: l.id, title: t })).then(() => { setMode(''); setText(''); }).catch(() => {});
   };
+  const open = (m: typeof mode, initial = '') => { setMode(mode === m ? '' : m); setText(initial); };
+  const remove = () => { if (window.confirm('Remove this lead from the map? Requests already sent stay in Traffic.')) act('leads.remove', { id: l.id }).then(close).catch(() => {}); };
+  const canConfirm = l.requests > 0 && !mine && !(proof && l.status === 'confirmed');
+  const FORM = { rename: ['New name', 'Save'], stop: ['Why stop? This is shown on the lead.', 'Stop lead'], confirm: ['What did you check? Shown as the reason.', 'Confirm it'] } as const;
 
   return (
-    <div className="gdetail">
-      <div className="gd-main">
-        <div><div className="small muted">Lead {l.id}{l.endpoint ? <> · <code>{l.endpoint}</code></> : ''} · {isAgent(l.author) ? 'by the agent' : 'by you'}</div><h2>{l.title}</h2></div>
-        <span className={`pill ${k.cls}`}>{k.chip}</span>
-        <div className="sum">{summary}</div>
-        <div className="row" style={{ gap: 8, alignItems: 'center' }}>
-          <button className="btn primary big" onClick={primary.run}>{primary.label}</button>
-          {l.requests > 0 && l.stopReason === null && primary.label !== 'Ask the agent to test it' && <button className="btn" onClick={deeper}>Ask the agent to go deeper</button>}
+    <div className="gdetail lead">
+      <div className="ld-head">
+        <div className="ld-title">
+          <div className="small muted">Lead {l.id}{l.endpoint ? <> · <code>{l.endpoint}</code></> : ''} · {isAgent(l.author) ? 'by the agent' : 'by you'}</div>
+          <h2>{l.title}</h2>
+          <span className={`pill ${k.cls}`}>{k.chip}</span>
         </div>
-        <div className="row" style={{ gap: 4 }}>
-          <button className="btn ghost small" onClick={() => { setMode(mode === 'rename' ? '' : 'rename'); setText(l.title); }}>Rename</button>
-          {l.stopReason === null && <button className="btn ghost small" onClick={() => { setMode(mode === 'stop' ? '' : 'stop'); setText(''); }}>Stop</button>}
-          <button className="btn ghost small" onClick={() => { if (window.confirm('Remove this lead from the map? Requests already sent stay in Traffic.')) act('leads.remove', { id: l.id }).then(close).catch(() => {}); }}>Remove</button>
+        <div className="ld-tools">
+          <IconButton icon="rename" label="Rename" on={mode === 'rename'} onClick={() => open('rename', l.title)} />
+          {stopped
+            ? <IconButton icon="reopen" label="Reopen this lead" onClick={() => { act('leads.reopen', { id: l.id }).catch(() => {}); }} />
+            : <IconButton icon="stop" label="Stop working on this lead" on={mode === 'stop'} onClick={() => open('stop')} />}
+          <IconButton icon="remove" label="Remove from the map" danger onClick={remove} />
+          <span className="sep" />
+          <IconButton icon="close" label="Close details" onClick={close} />
         </div>
-        {mode && (
-          <div className="inline-form">
-            <input className="grow" autoFocus value={text} placeholder={mode === 'stop' ? 'Why stop? This is shown on the lead.' : 'New name'} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && submit()} />
-            <button className="btn" onClick={submit}>Save</button>
-          </div>
-        )}
       </div>
-      <div className="gd-side">
-        <div className="gd-h"><h3>Requests</h3><button className="xbtn" aria-label="Close details" onClick={close}>×</button></div>
-        {findings.map((f) => (
-          <div key={f.id} className="logline" style={{ padding: '6px 0' }} onClick={() => go({ tool: 'access', findingId: f.id })}><Verdict v={f.status} /> <a className="ref">{f.title}</a></div>
-        ))}
-        {requests.length ? (
-          <table className="t">
-            <thead><tr><th style={{ width: '8%' }}>Req</th><th style={{ width: '40%' }}>Request</th><th style={{ width: '11%' }}>Status</th><th style={{ width: '11%' }}>By</th><th style={{ width: '30%' }}>Reason</th></tr></thead>
-            <tbody>
-              {requests.slice(0, 60).map((r) => (
-                <tr key={r.id} className="click" onClick={() => go({ tool: 'traffic', requestId: r.id })}>
-                  <th scope="row" className="mono muted">{r.id}</th>
-                  <td><code style={{ overflowWrap: 'anywhere' }}>{r.method} {r.path.length > 44 ? `\u2026${r.path.slice(-42)}` : r.path}</code></td>
-                  <td><Status code={r.status} error={r.error} /></td>
-                  <td style={{ color: isAgent(r.author) ? 'var(--agent)' : 'var(--you)' }}>{isAgent(r.author) ? 'Agent' : 'You'}</td>
-                  <td style={{ color: 'var(--text2)' }}>{r.reason ?? ''}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : <div className="muted" style={{ padding: '12px 0' }}>No requests sent, so this does not count as tested.</div>}
+      <div className="sum">{summary}</div>
+      {mode && (
+        <div className="inline-form" style={{ maxWidth: 640 }}>
+          <input className="grow" autoFocus value={text} placeholder={FORM[mode][0]} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') submit(); if (e.key === 'Escape') setMode(''); }} />
+          <button className="btn primary" onClick={submit}>{FORM[mode][1]}</button>
+          <button className="btn ghost" onClick={() => setMode('')}>Cancel</button>
+        </div>
+      )}
+      {findings.length > 0 && (
+        <div className="ld-list">
+          {findings.map((f) => f.kind === 'by-hand' ? (
+            <div key={f.id} className="frow" style={{ cursor: 'default' }}>
+              <span className="verdict byhand">Confirmed by you</span>
+              <span className="grow muted">Your own check, not a fixed rule. Finding {f.id}.</span>
+              <button className="btn ghost small" onClick={() => { act('findings.withdraw', { id: f.id }).catch(() => {}); }}>Take back</button>
+            </div>
+          ) : (
+            <button key={f.id} className="frow" onClick={() => go({ tool: 'access', findingId: f.id })}>
+              {f.status !== l.status && <Verdict v={f.status} />}
+              <span className="chip id">Finding {f.id}</span>
+              <span className="grow">{f.title}</span>
+              <span className="go" aria-hidden="true">›</span>
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="ld-bar">
+        <h3>{requests.length ? `${l.requests} request${l.requests === 1 ? '' : 's'}` : 'Requests'}</h3>
+        {canConfirm && <button className="btn" onClick={() => open('confirm')}><Icon name="check" size={14} /> I verified this</button>}
+        {l.requests > 0 && !stopped && <button className="btn" onClick={deeper}>Ask the agent to go deeper</button>}
+        {primary && <button className="btn primary" onClick={primary.run}>{primary.label}</button>}
       </div>
+      {requests.length ? (
+        <table className="t fixed">
+          <thead><tr><th style={{ width: 64 }}>Req</th><th style={{ width: '38%' }}>Request</th><th style={{ width: 72 }}>Status</th><th style={{ width: 72 }}>By</th><th>Reason</th></tr></thead>
+          <tbody>
+            {requests.slice(0, 60).map((r) => (
+              <tr key={r.id} className="click" onClick={() => go({ tool: 'traffic', requestId: r.id })}>
+                <th scope="row" className="mono muted">{r.id}</th>
+                <td className="cut" title={`${r.method} ${r.path}`}><code>{r.method} {r.path}</code></td>
+                <td><Status code={r.status} error={r.error} /></td>
+                <td style={{ color: isAgent(r.author) ? 'var(--agent)' : 'var(--you)' }}>{isAgent(r.author) ? 'Agent' : 'You'}</td>
+                <td className="cut" title={r.reason ?? ''} style={{ color: 'var(--text2)' }}>{r.reason ?? ''}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : <div className="muted">No requests sent, so this does not count as tested.</div>}
+      {requests.length > 60 && <div className="muted small">Showing the latest 60. All of them are in Traffic.</div>}
     </div>
   );
 }

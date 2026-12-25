@@ -24,7 +24,7 @@ export interface ActionDef<S extends z.ZodType = z.ZodType> {
   effect: Effect;
   testerOnly?: boolean;
   /** Network actions list every request they will send so scope, limits and approval are checked first. */
-  targets?: (e: Engine, params: z.infer<S>) => { url: string; method: string }[];
+  targets?: (e: Engine, params: z.infer<S>, agent?: boolean) => { url: string; method: string }[];
   run: (e: Engine, params: z.infer<S>, actor: Actor, reason: string | null, ctx: { leadId: number | null }) => Promise<RunOutput> | RunOutput;
 }
 
@@ -94,6 +94,8 @@ export class Engine extends EventEmitter {
 
   /** Why a request needs the tester's approval before an agent may send it, or null. */
   get confirmChanges(): boolean { return this.store.kvGet('confirmChanges', false); }
+  /** How far the agent goes on its own: every endpoint and parameter, or the main flows only. */
+  get depth(): 'quick' | 'thorough' { return this.store.kvGet<'quick' | 'thorough'>('depth', 'thorough'); }
 
   approvalReason(t: { url: string; method: string }): string | null {
     // Off by default so the agent can work end to end; the tester can turn it on. Sensitive endpoints always ask.
@@ -133,7 +135,7 @@ export class Engine extends EventEmitter {
             if (task.takenOver) return block('The tester has taken over. No new agent requests until they hand back.');
             if (task.mode !== 'auto') return block('Assist mode: prepare the request and wait for the tester to send it.');
             if (!task.limits) return block('Auto needs a request limit.');
-            const targets = def.targets?.(this, params) ?? [];
+            const targets = def.targets?.(this, params, true) ?? [];
             const scope = this.scope;
             const out = targets.find((t) => !inScope(scope, t.url));
             if (out) return block(scope.include.length ? `Out of scope: ${out.url}` : `Out of scope: ${out.url}. Nothing is in scope yet. Only the tester can add a target: ask them which one they are allowed to test.`);
@@ -211,9 +213,19 @@ export class Engine extends EventEmitter {
       path: parsed.target, reqHeaders: parsed.headers, reqBody: parsed.body, rawRequest: req.bytes,
     });
     const response = await sendRaw(req.target, req.bytes, { timeoutMs: req.timeoutMs });
+    if (response.tlsError) this.noteCertificate(`${req.target.host}:${req.target.port}`, response.tlsError);
     this.store.setResponse(id, { status: response.status, respHeaders: response.headers, respBody: response.body, durationMs: response.durationMs, error: response.error });
     this.changed('traffic', 'task');
     return { id, response };
+  }
+
+  /** Hosts whose certificate is not trusted (self-signed, expired, wrong name). Worth knowing, and worth reporting. */
+  get certificates(): Record<string, string> { return this.store.kvGet<Record<string, string>>('certificates', {}); }
+  private noteCertificate(host: string, why: string) {
+    const all = this.certificates;
+    if (all[host] === why) return;
+    this.store.kvSet('certificates', { ...all, [host]: why });
+    this.changed('traffic');
   }
 
   private async pace(maxPerSec: number) {
@@ -223,7 +235,7 @@ export class Engine extends EventEmitter {
     if (at > Date.now()) await new Promise((r) => setTimeout(r, at - Date.now()));
   }
 
-  /** Called by the proxy for every recorded request, to keep each profile's latest sign-in per host. */
+  /** Called by the proxy for every recorded request, to keep each profile's latest sign-in per host and port, so two local targets never share a session. */
   observeAuth(profile: string, host: string, auth: Record<string, string>) {
     if (!Object.keys(auth).length) return;
     const ids = this.identities;

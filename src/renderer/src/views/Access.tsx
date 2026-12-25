@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { act, toast, useLive } from '../api';
+import { act, hostOf, toast, useLive } from '../api';
 import type { ViewProps } from '../App';
 import { HttpText, Pane, Verdict } from './shared';
 
@@ -7,6 +7,12 @@ export function AccessView({ nav, go }: ViewProps) {
   const [ids] = useLive<any[]>(() => act('access.identities'), ['access']);
   const [owner, setOwner] = useState('User A');
   const [other, setOther] = useState('User B');
+  // Test users the agent signed in come first: the two empty defaults are only a starting point.
+  const signedIn = (ids ?? []).filter((i) => Object.keys(i.hosts).length).map((i) => i.name as string);
+  useEffect(() => {
+    if (signedIn.length < 2 || signedIn.includes(owner) || signedIn.includes(other)) return;
+    setOwner(signedIn[0]); setOther(signedIn[1]);
+  }, [signedIn.join('|')]);
   const [cands] = useLive<any[]>(() => act('access.candidates', { owner, includeUnsafe: true }), ['traffic', 'access'], [owner]);
   const [last] = useLive<any>(() => act('access.lastRun'), ['access']);
   const [picked, setPicked] = useState<Set<number> | null>(null);
@@ -39,7 +45,7 @@ export function AccessView({ nav, go }: ViewProps) {
     } catch { /* toasted */ } finally { setRunning(false); }
   };
   const open = (profile: string) => act('browser.open', { profile }).catch(() => {});
-  const names = [...new Set(['User A', 'User B', ...(ids ?? []).map((i) => i.name)])];
+  const names = [...new Set([...(signedIn.length >= 2 ? [] : ['User A', 'User B']), ...(ids ?? []).map((i) => i.name)])].filter((n) => signedIn.length < 2 || signedIn.includes(n) || n === owner || n === other);
   const ownerId = ids?.find((i) => i.name === owner);
 
   if (finding) return <FindingView id={finding} back={() => setFinding(null)} go={go} />;
@@ -49,7 +55,7 @@ export function AccessView({ nav, go }: ViewProps) {
       <div className="steps">
         <div className="step">
           <h4>1. Sign in as two users</h4>
-          <p className="muted small">Each browser has its own profile and trusts the Balrog certificate only in that window. Sign in yourself; the agent never types passwords.</p>
+          <p className="muted small">Each browser has its own profile and trusts the Balrog certificate only in that window. Sign in here yourself, or give the agent two test accounts in the chat and it signs in for you.</p>
           <div className="row">
             {names.map((n) => {
               const id = ids?.find((i) => i.name === n);
@@ -85,7 +91,7 @@ export function AccessView({ nav, go }: ViewProps) {
                   <td><input type="checkbox" checked={chosen.has(c.id)} onChange={() => toggle(c.id)} /></td>
                   <td className="muted"><a className="ref" onClick={() => go({ tool: 'traffic', requestId: c.id })}>{c.id}</a></td>
                   <td>{c.method}{c.changesData && <span className="chip warn" title="May change data. Not selected unless you tick it.">writes</span>}</td>
-                  <td>{c.host}</td><td className="path" title={c.path}>{c.path}</td>
+                  <td>{hostOf(c)}</td><td className="path" title={c.path}>{c.path}</td>
                   <td>{c.objectIds.map((o: any, i: number) => <span key={i} className="chip id" title={o.where}>{o.name}={o.value.slice(0, 24)}</span>)}</td>
                 </tr>
               ))}

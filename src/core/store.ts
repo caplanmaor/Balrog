@@ -252,6 +252,17 @@ export class Store {
     const r = this.db.prepare('SELECT * FROM findings WHERE id = ?').get(id);
     return r ? this.findingRow(r) : null;
   }
+  removeFinding(id: number) { this.db.prepare('DELETE FROM findings WHERE id = ?').run(id); }
+  setFindingEvidence(id: number, evidence: unknown) {
+    this.db.prepare('UPDATE findings SET evidence = ? WHERE id = ?').run(JSON.stringify(evidence), id);
+  }
+  /** Counts requests that were sent before the lead existed towards it. A request already counted for another lead stays there. */
+  creditRequests(leadId: number, ids: number[], move = false): number {
+    let n = 0;
+    const q = this.db.prepare(`UPDATE requests SET lead_id = ? WHERE id = ?${move ? '' : ' AND lead_id IS NULL'}`);
+    for (const id of ids) n += Number(q.run(leadId, id).changes);
+    return n;
+  }
   setFindingOpinion(id: number, opinion: string) {
     this.db.prepare('UPDATE findings SET agent_opinion = ? WHERE id = ?').run(opinion, id);
   }
@@ -305,17 +316,19 @@ export class Store {
   }
   deleteLead(id: number) { this.db.prepare('DELETE FROM leads WHERE id = ?').run(id); }
   /** What actually ran for each lead: requests sent, the time of the latest one, and findings by status. */
-  leadActivity(): Map<number, { requests: number; lastTs: number; confirmed: number; needsReview: number; actions: number }> {
-    const out = new Map<number, { requests: number; lastTs: number; confirmed: number; needsReview: number; actions: number }>();
-    const at = (id: number) => { if (!out.has(id)) out.set(id, { requests: 0, lastTs: 0, confirmed: 0, needsReview: 0, actions: 0 }); return out.get(id)!; };
+  leadActivity(): Map<number, { requests: number; lastTs: number; confirmed: number; byHand: number; needsReview: number; actions: number }> {
+    const out = new Map<number, { requests: number; lastTs: number; confirmed: number; byHand: number; needsReview: number; actions: number }>();
+    const at = (id: number) => { if (!out.has(id)) out.set(id, { requests: 0, lastTs: 0, confirmed: 0, byHand: 0, needsReview: 0, actions: 0 }); return out.get(id)!; };
     for (const r of this.db.prepare('SELECT lead_id AS id, count(*) AS n, max(ts) AS last FROM requests WHERE lead_id IS NOT NULL GROUP BY lead_id').all() as any[]) {
       const a = at(r.id); a.requests = r.n; a.lastTs = r.last;
     }
     for (const r of this.db.prepare("SELECT lead_id AS id, count(*) AS n, max(ts) AS last FROM action_log WHERE lead_id IS NOT NULL AND outcome = 'ok' GROUP BY lead_id").all() as any[]) {
       const a = at(r.id); a.actions = r.n; a.lastTs = Math.max(a.lastTs, r.last);
     }
-    for (const r of this.db.prepare('SELECT lead_id AS id, status, count(*) AS n FROM findings WHERE lead_id IS NOT NULL GROUP BY lead_id, status').all() as any[]) {
-      const a = at(r.id); if (r.status === 'confirmed') a.confirmed = r.n; else a.needsReview = r.n;
+    for (const r of this.db.prepare("SELECT lead_id AS id, status, kind = 'by-hand' AS hand, count(*) AS n FROM findings WHERE lead_id IS NOT NULL GROUP BY lead_id, status, 3").all() as any[]) {
+      const a = at(r.id);
+      if (r.status !== 'confirmed') a.needsReview += r.n;
+      else { a.confirmed += r.n; if (r.hand) a.byHand += r.n; }
     }
     return out;
   }

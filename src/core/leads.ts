@@ -11,6 +11,8 @@ export interface LeadView extends Lead {
   /** Other logged actions, such as drafted tabs. */
   actions: number;
   confirmed: number;
+  /** How many of the confirmed findings the tester confirmed themself, with no fixed rule behind them. */
+  byHand: number;
   needsReview: number;
   lastTs: number;
 }
@@ -24,7 +26,7 @@ const ACTIVE_WINDOW_MS = 90_000;
 export function viewLeads(store: Store, now = Date.now()): LeadView[] {
   const activity = store.leadActivity();
   return store.listLeads().map((l) => {
-    const a = activity.get(l.id) ?? { requests: 0, actions: 0, confirmed: 0, needsReview: 0, lastTs: 0 };
+    const a = activity.get(l.id) ?? { requests: 0, actions: 0, confirmed: 0, byHand: 0, needsReview: 0, lastTs: 0 };
     let status: LeadStatus;
     if (a.confirmed) status = 'confirmed';
     else if (a.needsReview) status = 'needs_review';

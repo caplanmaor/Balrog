@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { act, addSource, allowTargets, app, isAgent, reposIn, targetsIn, time, toast, useLive, type Nav } from '../api';
+import { act, actionLabel, addSource, allowTargets, app, isAgent, reposIn, targetsIn, time, toast, useLive, type Nav } from '../api';
 import type { ViewProps } from '../App';
 import { Author } from './shared';
 import { ResearchMap } from './Graph';
@@ -46,7 +46,7 @@ function describe(s: Step) {
   const sent = s.actions.filter((a) => a.action.ref?.kind === 'request').map((a) => a.action.ref.id as number);
   const bad = s.actions.some((a) => a.action.status === 'blocked' || a.action.status === 'error');
   const asks = s.actions.some((a) => a.action.status === 'needs_approval');
-  const title = s.text ? headline(s.text) : s.actions[0]?.action.reason ? headline(s.actions[0].action.reason) : `${s.actions.length} action${s.actions.length === 1 ? '' : 's'}: ${[...new Set(s.actions.map((a) => a.action.name))].slice(0, 3).join(', ')}`;
+  const title = s.text ? headline(s.text) : s.actions[0]?.action.reason ? headline(s.actions[0].action.reason) : `${s.actions.length} action${s.actions.length === 1 ? '' : 's'}: ${[...new Set(s.actions.map((a) => actionLabel(a.action.name)))].slice(0, 3).join(', ')}`;
   const meta = sent.length ? `req ${Math.min(...sent)}${sent.length > 1 ? `\u2013${Math.max(...sent)}` : ''}` : time(s.ts).slice(0, 5);
   const dot = s.who === 'You' ? 'var(--accent)' : s.who === 'Balrog' ? 'var(--faint)' : bad ? 'var(--err-dot)' : asks ? 'var(--warn-dot)' : sent.length ? 'var(--ok-dot)' : '#B9A6EA';
   const leadId: number | undefined = s.actions.find((a) => a.action.leadId)?.action.leadId ?? (s.text.match(/\blead\s+#?(\d+)/i) ? Number(s.text.match(/\blead\s+#?(\d+)/i)![1]) : undefined);
@@ -74,7 +74,7 @@ export function AgentView({ go }: ViewProps) {
     const confirmed = ls.filter((l) => l.status === 'confirmed').length;
     const evidence = ls.filter((l) => l.claim && l.status !== 'confirmed' && l.stopReason === null).length;
     const dead = ls.filter((l) => l.status === 'dead_end').length;
-    const untested = (graph?.endpoints ?? []).filter((e: any) => !e.leadIds.length).length;
+    const untested = (graph?.endpoints ?? []).filter((e: any) => !e.leadIds.length && !e.requests).length;
     const parts = [confirmed ? `${confirmed} confirmed` : '', evidence ? `${evidence} with evidence, not proven` : '', n(dead, 'dead end'), n(untested, 'endpoint untested', 'endpoints untested')].filter(Boolean);
     return ls.length && parts.length ? parts.join(' \u00b7 ') : null;
   })();
@@ -103,6 +103,9 @@ export function AgentView({ go }: ViewProps) {
     out.push(body.slice(last));
     return out;
   };
+  const [sources] = useLive<any[]>(() => act('source.list'), ['source']);
+  const [scopeNow] = useLive<any>(() => act('scope.get'), ['scope']);
+  const codeOnly = !!sources?.length && !scopeNow?.scope.include.length;
   const say = (t: string) => { if (t.trim()) void app('agent.say', t.trim()); };
   const [ask, setAsk] = useState<{ text: string; targets: ReturnType<typeof targetsIn>; repos: string[] } | null>(null);
   const [cloning, setCloning] = useState(false);
@@ -157,8 +160,14 @@ export function AgentView({ go }: ViewProps) {
         <div className="steplist">
           {!steps.length ? (
             <div className="empty">
-              <p><b>Tell the agent what to test.</b> It maps the target, tests it and proves what it finds on its own, inside the scope and limits you set.</p>
-              <p>If the app has a login, give it two test accounts so it can check what one user can reach of another's. Anything you type here goes to the model.</p>
+              {codeOnly ? <>
+                <p><b>Ask the agent to review the code.</b> It reads the source you added, finds where checks are missing or weak, and puts each one on the map as a lead with its file and line.</p>
+                <p>It can read the code but cannot change or run it. Add a running copy as a target and it will test those leads for real. Anything you type here goes to the model.</p>
+                <p><button className="btn primary" onClick={() => say('Review the source code for security problems and add each one to the map as a lead.')}>Review the code</button></p>
+              </> : <>
+                <p><b>Tell the agent what to test.</b> It maps the target, tests it and proves what it finds on its own, inside the scope and limits you set.</p>
+                <p>If the app has a login, give it two test accounts so it can check what one user can reach of another's. Anything you type here goes to the model.</p>
+              </>}
               <p>You can correct it at any time, or stop it with Take over (F9).</p>
               {settings && !settings.hasKey && <p><a className="ref" onClick={() => go({ tool: 'settings' })}>Add a model key</a> to use it. Every tool works without one.</p>}
             </div>
@@ -182,7 +191,7 @@ export function AgentView({ go }: ViewProps) {
                     {s.text && rest(s.text) && <div className="body">{linked(rest(s.text))}</div>}
                     {s.actions.map((a) => (
                       <div key={a.id} className={`sact ${a.action.status}`}>
-                        <span className="mono">{a.action.name}</span>{a.action.reason ? ` ${a.action.reason}` : ''}
+                        <span className="alabel" title={a.action.name}>{actionLabel(a.action.name)}</span>{a.action.reason ? ` ${a.action.reason}` : ''}
                         {a.action.status !== 'ok' && <span className="outcome"> {a.action.status.replace('_', ' ')}{a.text ? `: ${a.text}` : ''}</span>}
                         {a.action.ref && a.action.ref.kind !== 'approval' && <a className="ref" onClick={() => openRef(a.action.ref)}> open {a.action.ref.kind} {a.action.ref.id}</a>}
                       </div>
@@ -193,7 +202,7 @@ export function AgentView({ go }: ViewProps) {
               </div>
             );
           })}
-          {settings?.running && <div className="srow-wrap"><div className="srow"><span className="sdot pulse" style={{ background: 'var(--agent)' }} /><span className="stitle muted">Working...</span></div></div>}
+          {settings?.running && <div className="srow-wrap"><div className="srow"><span className="sdot pulse" style={{ background: 'var(--agent)' }} /><span className="stitle muted">{settings.activity || 'Working'}...</span></div></div>}
           <div ref={end} />
         </div>
 
@@ -212,10 +221,10 @@ export function AgentView({ go }: ViewProps) {
               </div>
             </div>
           )}
-          <Waiting go={go} running={!!settings?.running} onCount={setWaiting} />
+          <Waiting go={go} running={!!settings?.running} auto={(task?.mode ?? 'auto') === 'auto'} onCount={setWaiting} />
           <div className="composer">
             <label htmlFor="goal" className="sr">Message the agent</label>
-            <textarea id="goal" rows={1} value={text} placeholder={chat?.length ? 'Goal, question or correction' : 'What should it test? Add the URL and test accounts'} onChange={(e) => setText(e.target.value)}
+            <textarea id="goal" rows={1} value={text} placeholder={chat?.length ? 'Goal, question or correction' : codeOnly ? 'What should it look for in the code?' : 'What should it test? Add the URL and test accounts'} onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); } }} />
             <button className="btn dark" disabled={!text.trim()} onClick={() => void send()}>Send</button>
           </div>
@@ -237,7 +246,7 @@ function attackTotal(a: any): number {
 }
 
 /** What is waiting on the tester: approvals the engine asked for, and requests an agent prepared but may not send. */
-function Waiting({ go, running, onCount }: { go: (n: Nav) => void; running: boolean; onCount: (n: number) => void }) {
+function Waiting({ go, running, auto, onCount }: { go: (n: Nav) => void; running: boolean; auto: boolean; onCount: (n: number) => void }) {
   const [approvals] = useLive<any[]>(() => act('approvals.list', { status: 'pending' }), ['approvals']);
   const [tabs] = useLive<any[]>(() => act('sender.tabs'), ['sender', 'traffic', 'chat']);
   const [attacks] = useLive<any[]>(() => act('bulk.list'), ['bulk', 'chat']);
@@ -248,7 +257,8 @@ function Waiting({ go, running, onCount }: { go: (n: Nav) => void; running: bool
   const urls = drafts.map((d) => `${d.item.target.scheme}://${d.item.target.host}:${d.item.target.port}${(d.item.raw.split('\n')[0].split(' ')[1] ?? '/').replace(/\u00a7/g, '')}`);
   const [scoped] = useLive<boolean[]>(() => (urls.length ? act('scope.check', { urls }) : Promise.resolve([])), ['scope', 'settings'], [urls.join('|')]);
   // While the agent is still working, its drafts are work in progress, not a question for the tester.
-  const shown = running ? [] : drafts;
+  // In Auto the agent sends for itself, so a draft it left behind is not a question either: it stays in its tool.
+  const shown = running || auto ? [] : drafts;
   const count = (approvals?.length ?? 0) + shown.length;
   useEffect(() => { onCount(count); }, [count, onCount]);
   if (!count) return null;
@@ -258,7 +268,7 @@ function Waiting({ go, running, onCount }: { go: (n: Nav) => void; running: bool
       {approvals?.map((a) => (
         <div key={`a${a.id}`} className="ask">
           <div className="ask-head">Needs your approval<div className="tags"><span className="chip warn">Changes data</span></div></div>
-          <div className="what"><Author author={a.author} /> wants to run <span className="mono">{a.action}</span>{a.reason ? `: ${a.reason}` : ''}<br /><span className="warn-text">{a.why}</span></div>
+          <div className="what"><Author author={a.author} /> wants to: <b title={a.action}>{actionLabel(a.action).toLowerCase()}</b>{a.reason ? `: ${a.reason}` : ''}<br /><span className="warn-text">{a.why}</span></div>
           <div className="btns">
             <button className="btn primary big" onClick={() => act('approvals.decide', { id: a.id, approve: true }).catch(() => {})}>Approve</button>
             <button className="btn ghost big" onClick={() => act('approvals.decide', { id: a.id, approve: false }).catch(() => {})}>Deny</button>
@@ -288,7 +298,9 @@ function Waiting({ go, running, onCount }: { go: (n: Nav) => void; running: bool
             </div>
             <div className="what">{d.kind === 'attack' ? 'Bulk Sender' : 'Request Sender'}: {n} request{n === 1 ? '' : 's'} to <code>{path}</code> on {d.item.target.host}</div>
             <div className="btns">
-              <button className="btn primary big" disabled={!n} onClick={sendIt}>Send {n} request{n === 1 ? '' : 's'}</button>
+              {inScope === false
+                ? <button className="btn big" onClick={() => go({ tool: 'settings' })}>Not in scope: open Targets and scope</button>
+                : <button className="btn primary big" disabled={!n} onClick={sendIt}>Send {n} request{n === 1 ? '' : 's'}</button>}
               <button className="btn big" onClick={() => go({ tool: d.kind === 'attack' ? 'bulk' : 'sender', tabId: d.id })}>Edit</button>
               <button className="btn ghost big" onClick={() => act(d.kind === 'attack' ? 'bulk.remove' : 'sender.closeTab', { id: d.id }).catch(() => {})}>Discard</button>
             </div>

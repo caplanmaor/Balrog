@@ -212,7 +212,7 @@ export class Proxy implements ProxyControl {
 
     this.record(req.id, identity, method, url, headers, body, null);
     if (identity) {
-      try { e.observeAuth(identity, new URL(url).hostname, authHeadersOf(headers)); } catch { /* bad URL */ }
+      try { const u = new URL(url); e.observeAuth(identity, `${u.hostname}:${u.port || (u.protocol === 'https:' ? 443 : 80)}`, authHeadersOf(headers)); } catch { /* bad URL */ }
     }
     return Object.keys(result).length ? result : undefined;
   }

@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 
 export const DECODER_OPS = ['base64-encode', 'base64-decode', 'base64url-decode', 'url-encode', 'url-decode', 'hex-encode', 'hex-decode',
   'html-encode', 'html-decode', 'jwt-decode', 'md5', 'sha1', 'sha256'] as const;
@@ -52,6 +52,14 @@ export function peel(input: string, maxLayers = 8): { op: DecoderOp; output: str
     cur = (next as { output: string }).output;
   }
   return layers;
+}
+
+/** Builds a JWT from a payload, unsigned ("none") or signed with a key the caller supplies, to test how a target checks tokens. */
+export function makeJwt(payload: unknown, alg: 'none' | 'HS256' | 'HS384' | 'HS512', key = '', header: Record<string, unknown> = {}): string {
+  const part = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const body = `${part({ alg, typ: 'JWT', ...header })}.${part(payload)}`;
+  if (alg === 'none') return `${body}.`;
+  return `${body}.${createHmac(`sha${alg.slice(2)}`, key).update(body).digest('base64url')}`;
 }
 
 export interface DiffLine { type: 'same' | 'add' | 'del'; text: string }

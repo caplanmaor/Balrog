@@ -279,7 +279,8 @@ describe('proxy and the two-user access test', () => {
     expect(rows.find((r) => r.path === '/api/orders/1001').status).toBe(200);
     const ids = (await engine.dispatch(TESTER, 'access.identities')).result as any[];
     expect(ids.map((i) => i.name).sort()).toEqual(['User A', 'User B']);
-    expect(ids[0].hosts['127.0.0.1']).toEqual(['cookie']);
+    expect(Object.keys(ids[0].hosts)[0]).toMatch(/^127\.0\.0\.1:\d+$/);
+    expect(Object.values(ids[0].hosts)[0]).toEqual(['cookie']);
   });
 
   it('finds the IDOR, proves it with the owner marker, and leaves the rest alone', async () => {

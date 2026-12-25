@@ -3,6 +3,7 @@ import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import { safeStorage } from 'electron';
 import { callTool, INSTRUCTIONS, listTools, type Engine } from '../core/index.js';
+import { graphOf } from '../core/leads.js';
 
 export interface ChatItem {
   id: number;
@@ -22,7 +23,7 @@ const MAX_TOOL_TEXT = 30_000;
 const ANTHROPIC_PRICES: Record<string, [number, number]> = {
   'claude-fable-5-2': [8, 40], 'claude-opus-5-6': [4, 20], 'claude-opus-5-5': [4, 20], 'claude-sonnet-5-6': [2, 10], 'claude-sonnet-5-5': [2, 10], 'claude-haiku-5-5': [0.1, 0.5],
 };
-const STYLE = 'When you mention a request, tab, finding or lead, give its id like "request 12", "tab 3", "finding 2", "lead 5" or "attack 1" so the tester can open it. Be brief. Write plain text: the chat does not render markdown. Start every message with a headline of at most ten words on a line of its own, saying what you found or did ("Orders: evidence found", not "Let me check"). The headline of your last message in a turn is shown to the tester as the conclusion so far, so make it the one-sentence answer. Name tools as the tester sees them (Bulk Sender, Request Sender, Access Tester), never by action name. When you have prepared something for the tester to send, say it is waiting in the approval card under this chat.';
+const STYLE = 'When you mention a request, tab, finding or lead, give its id like "request 12", "tab 3", "finding 2", "lead 5" or "attack 1" so the tester can open it. Be brief. Write plain text: the chat does not render markdown. Start every message with a headline of at most ten words on a line of its own, saying what you found or did ("Orders: evidence found", not "Let me check"). The headline of your last message in a turn is shown to the tester as the conclusion so far, so make it the one-sentence answer. Name tools as the tester sees them (Bulk Sender, Request Sender, Access Tester), never by action name. When you have prepared something for the tester to send, say it is waiting in the approval card under this chat. Write for the tester, not about the machinery: never mention leadId, action or parameter names, "tagged" requests or placeholders. Do not end with a question about whether to continue; say what you did and what is left, if anything, and why.';
 
 /**
  * The built-in agent. It has no abilities of its own: it calls the same actions as the interface and outside
@@ -42,6 +43,30 @@ export class BuiltInAgent {
   }
 
   /** Stops and picks up the conversation of the project that is now open. */
+  /** What the agent is looking at right now, shown while it works: reads leave no step of their own. */
+  private activity = '';
+  private note(text: string) { if (text && text !== this.activity) { this.activity = text; this.engine.changed('chat'); } }
+  /** Steps the model declined in this run. */
+  private refusals = 0;
+  /** Times this run was told to keep going because the map still had gaps. */
+  private nudges = 0;
+  /**
+   * On thorough depth the agent is not done while endpoints it found have never been looked at.
+   * Returns what to tell it, or null when there is nothing left, it was told enough times, or it may not send.
+   */
+  private unfinished(): string | null {
+    const e = this.engine;
+    if (e.depth !== 'thorough' || e.task.mode !== 'auto' || e.task.takenOver || !e.scope.include.length || this.nudges >= 3) return null;
+    const lim = e.task.limits;
+    if (lim && e.task.used.requests >= lim.maxRequests) return null;
+    const g = graphOf(e.store, e.scope);
+    const untested = g.endpoints.filter((x) => !x.leadIds.length && !x.requests).map((x) => x.path);
+    const idle = g.leads.filter((l) => l.kind === 'lead' && l.status === 'idea').map((l) => `lead ${l.id} (${l.title})`);
+    if (!untested.length && !idle.length) return null;
+    this.nudges++;
+    this.push({ role: 'note', text: `Not finished: ${[untested.length ? `${untested.length} endpoint${untested.length === 1 ? '' : 's'} not looked at` : '', idle.length ? `${idle.length} lead${idle.length === 1 ? '' : 's'} not tested` : ''].filter(Boolean).join(', ')}. Continuing.` });
+    return `[Balrog, not the tester] Depth is thorough and the map still has gaps.${untested.length ? ` Endpoints with no lead: ${untested.slice(0, 40).join(', ')}.` : ''}${idle.length ? ` Leads with nothing sent: ${idle.slice(0, 20).join(', ')}.` : ''} Carry on without asking. Test each one (every parameter and form). Requests you already sent count once you pass them to leads_credit on the lead they served; one lead can cover many paths that behaved the same, so never add a lead per path just to close the list. Then give your final report.`;
+  }
   private gen = 0;
   private run: Promise<void> = Promise.resolve();
   /** Stops the agent and waits, briefly, for the run to finish saving into the project it belongs to. */
@@ -85,7 +110,7 @@ export class BuiltInAgent {
   private model(): string { const p = this.provider(); return this.pref(`agent.model.${p}`, DEFAULT_MODEL[p]); }
   settings() {
     const provider = this.provider();
-    return { provider, hasKey: !!this.key(provider), keySaved: fs.existsSync(this.keyFile(provider)), model: this.model(), running: !!this.abort };
+    return { provider, hasKey: !!this.key(provider), keySaved: fs.existsSync(this.keyFile(provider)), model: this.model(), running: !!this.abort, activity: this.abort ? this.activity : '' };
   }
   setModel(model: string) { const p = this.provider(); this.setPref(`agent.model.${p}`, model.trim() || DEFAULT_MODEL[p]); }
 
@@ -130,11 +155,13 @@ export class BuiltInAgent {
     }
     const abort = (this.abort = new AbortController());
     const gen = this.gen;
+    this.nudges = 0; this.refusals = 0; this.activity = '';
+    const mark = this.claude.length;
     let done!: () => void;
     this.run = new Promise<void>((r) => { done = r; });
     this.engine.changed('chat');
     try {
-      if (provider === 'anthropic') { this.claude.push({ role: 'user', content: this.withState(text) }); await this.loopClaude(abort.signal); }
+      if (provider === 'anthropic') { this.claude.push({ role: 'user', content: this.withState(text) }); await this.loopClaude(abort.signal, mark); }
       else { this.api.push({ role: 'user', content: text }); await this.loopOpenRouter(this.key(provider)!, abort.signal); }
     } catch (err) {
       if (!abort.signal.aborted) this.push({ role: 'note', text: `Agent stopped: ${describe(err)}` });
@@ -168,7 +195,9 @@ export class BuiltInAgent {
     const task = this.engine.task;
     const scope = this.engine.scope.include.map((r) => `${r.host}${r.port ? `:${r.port}` : ''}${r.pathPrefix ?? ''}`).join(', ');
     const code = this.engine.store.kvGet<{ name: string }[]>('sources', []).map((s) => s.name).join(', ');
-    return `Current mode: ${task.mode}.${code ? ` Source code you can read: ${code}.` : ''} In scope: ${scope || 'nothing yet, so no request can be sent; ask the tester which target they may test'}.${task.limits ? ` Requests used: ${task.used.requests} of ${task.limits.maxRequests}.` : ''}`;
+    const certs = Object.entries(this.engine.certificates).map(([h, w]) => `${h} (${w})`).join(', ');
+    return `Current mode: ${task.mode}. Depth: ${this.engine.depth}.${certs ? ` Certificate not trusted on ${certs}: requests are sent anyway, and it is worth a line in the report.` : ''}`
+      + ` ${code ? ` Source code you can read: ${code}.` : ''} In scope: ${scope || 'nothing yet, so no request can be sent; ask the tester which target they may test'}.${task.limits ? ` Requests used: ${task.used.requests} of ${task.limits.maxRequests}.` : ''}`;
   }
   /** The mode travels with the tester's message, so the system prompt stays byte-stable and cached. */
   private withState(text: string): string { return `${text}\n\n[${this.state()}]`; }
@@ -177,6 +206,7 @@ export class BuiltInAgent {
   private async runTool(name: string, args: Record<string, unknown>): Promise<string> {
     const out = await callTool(this.engine, AGENT_NAME, name, args);
     const def = [...this.engine.actions.values()].find((d) => d.name.replace(/\./g, '_') === name);
+    if (def?.effect === 'read') this.note(activityOf(def.name, args));
     if (def && def.effect !== 'read') {
       this.push({
         role: 'action', text: out.status === 'ok' ? '' : out.message ?? '',
@@ -187,7 +217,7 @@ export class BuiltInAgent {
     return text.length > MAX_TOOL_TEXT ? `${text.slice(0, MAX_TOOL_TEXT)}\n[truncated: ask for less, or use a smaller maxBody]` : text;
   }
 
-  private async loopClaude(signal: AbortSignal) {
+  private async loopClaude(signal: AbortSignal, mark: number) {
     const client = this.client();
     const tools: Anthropic.Beta.BetaTool[] = listTools(this.engine).map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema as Anthropic.Beta.BetaTool.InputSchema }));
     for (let step = 0; step < MAX_STEPS; step++) {
@@ -206,14 +236,29 @@ export class BuiltInAgent {
       const u = res.usage;
       this.spend(((u.input_tokens + (u.cache_creation_input_tokens ?? 0) * 1.25 + (u.cache_read_input_tokens ?? 0) * 0.1) * inPrice + u.output_tokens * outPrice) / 1e6);
       // The whole content goes back unchanged: thinking blocks are only valid in the conversation that produced them.
+      if (res.stop_reason === 'refusal') {
+        // A declined turn left in the conversation gets every later message declined too. Take this run back out,
+        // so the next message starts from the last point that worked. The map, leads and findings are untouched.
+        const why = res.stop_details?.type === 'refusal' && res.stop_details.category ? ` (${res.stop_details.category})` : '';
+        // Part-way through a run, one declined step should not throw the rest away: say so and let it carry on without that step.
+        const lastTurn = this.claude[this.claude.length - 1];
+        if (step > 0 && this.refusals++ < 2 && lastTurn?.role === 'user' && Array.isArray(lastTurn.content)) {
+          lastTurn.content.push({ type: 'text', text: '[Balrog, not the tester] Your last step was declined by the model provider\'s safety filter. Do not attempt that step or technique again. Record it on its lead as something for the tester to check by hand, then carry on with the rest of the testing.' });
+          this.push({ role: 'note', text: `The model declined one step${why}. The agent is carrying on without it.` });
+          continue;
+        }
+        this.claude.length = mark;
+        this.push({ role: 'note', text: `The model declined that${why}. That run was taken back out of the conversation, so your next message starts clean; the map, leads and findings are kept. Try saying what you want checked rather than how to attack it, or send that request yourself from Request Sender.` });
+        return;
+      }
       this.claude.push({ role: 'assistant', content: res.content as Anthropic.Beta.BetaContentBlockParam[] });
       const said = res.content.filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === 'text').map((b) => b.text).join('\n').trim();
       if (said) this.push({ role: 'agent', text: said });
-      if (res.stop_reason === 'refusal') { this.push({ role: 'note', text: `The model declined this request${res.stop_details?.type === 'refusal' && res.stop_details.category ? ` (${res.stop_details.category})` : ''}.` }); return; }
       if (res.stop_reason === 'max_tokens') this.push({ role: 'note', text: 'The model ran out of room mid-reply. Say "continue" to go on.' });
       if (res.stop_reason !== 'tool_use') {
-        if (!this.pending.length) return;
-        this.claude.push({ role: 'user', content: this.withState(this.pending.splice(0).join('\n\n')) });
+        const more = this.pending.length ? this.pending.splice(0).join('\n\n') : res.stop_reason === 'end_turn' ? this.unfinished() : null;
+        if (!more) return;
+        this.claude.push({ role: 'user', content: this.withState(more) });
         continue;
       }
       // Every call gets a result, in one message, even when stopped part-way: the API rejects a call left unanswered.
@@ -264,6 +309,26 @@ export class BuiltInAgent {
     let start = Math.max(0, this.api.length - 60);
     while (start < this.api.length && this.api[start].role !== 'user') start++;
     return this.api.slice(start);
+  }
+}
+
+/** A few words on what a read is looking at, for the line shown while the agent works. */
+function activityOf(action: string, a: Record<string, unknown>): string {
+  const s = (v: unknown) => String(v ?? '').slice(0, 60);
+  switch (action) {
+    case 'source.read': return `Reading ${s(a.file)}`;
+    case 'source.search': return `Searching the code for "${s(a.query)}"`;
+    case 'source.tree': return `Listing files${a.dir ? ` in ${s(a.dir)}` : ''}`;
+    case 'source.list': return 'Checking for source code';
+    case 'traffic.get': return `Reading request ${s(a.id)}`;
+    case 'traffic.list': return 'Looking through the traffic';
+    case 'sitemap.get': return 'Reading the site map';
+    case 'leads.graph': case 'leads.list': case 'leads.detail': return 'Checking the map';
+    case 'bulk.results': return 'Reading Bulk Sender results';
+    case 'findings.list': case 'findings.get': return 'Reading findings';
+    case 'access.candidates': case 'access.identities': case 'access.lastRun': return 'Checking the Access Tester';
+    case 'decoder.transform': case 'decoder.peel': case 'decoder.makeJwt': return 'Working on a token';
+    default: return '';
   }
 }
 

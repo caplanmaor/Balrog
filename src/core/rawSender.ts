@@ -12,6 +12,8 @@ export interface RawResponse {
   /** Every byte the server sent. */
   raw: Buffer;
   durationMs: number;
+  /** Why the server's certificate is not trusted, when it is not. The request is sent all the same. */
+  tlsError?: string;
   error: string | null;
 }
 
@@ -29,6 +31,7 @@ export function sendRaw(target: Target, bytes: Buffer, opts: { timeoutMs?: numbe
     const chunks: Buffer[] = [];
     let size = 0;
     let done = false;
+    let tlsError: string | undefined;
     const socket: net.Socket = target.scheme === 'https'
       ? tls.connect({
           host: target.host, port: target.port, servername: opts.sni ?? (net.isIP(target.host) ? undefined : target.host),
@@ -42,11 +45,14 @@ export function sendRaw(target: Target, bytes: Buffer, opts: { timeoutMs?: numbe
       clearTimeout(timer);
       socket.destroy();
       const raw = Buffer.concat(chunks);
-      resolve({ ...parseResponse(raw), raw, durationMs: performance.now() - started, error: raw.length ? null : error });
+      resolve({ ...parseResponse(raw), raw, durationMs: performance.now() - started, error: raw.length ? null : error, tlsError });
     };
     const timer = setTimeout(() => finish(`No complete response within ${timeoutMs} ms`), timeoutMs);
 
-    socket.once(target.scheme === 'https' ? 'secureConnect' : 'connect', () => socket.write(bytes));
+    socket.once(target.scheme === 'https' ? 'secureConnect' : 'connect', () => {
+      if (target.scheme === 'https' && !(socket as tls.TLSSocket).authorized) tlsError = String((socket as tls.TLSSocket).authorizationError ?? 'not trusted');
+      socket.write(bytes);
+    });
     // Completion is tracked incrementally: re-scanning the whole response on every chunk would make
     // large downloads quadratic and stall the process.
     let plan: Plan | null = null;

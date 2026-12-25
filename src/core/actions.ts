@@ -6,8 +6,9 @@ import {
 } from './types.js';
 import { changedFields, fieldsOf, headText, looksText, parseRequest, prepareRaw, urlOf } from './httpText.js';
 import { inScope, SAFE_METHODS } from './scope.js';
+import { endpointOf } from './leads.js';
 import { authHeadersOf, buildReplay, findObjectIds, judge, type Verdict } from './accessTester.js';
-import { DECODER_OPS, diffLines, peel, transform } from './decoder.js';
+import { makeJwt, DECODER_OPS, diffLines, peel, transform } from './decoder.js';
 
 const targetSchema = z.object({ scheme: z.enum(['http', 'https']), host: z.string().min(1), port: z.number().int().min(1).max(65535) });
 const scopeRule = z.object({ host: z.string().min(1), scheme: z.enum(['http', 'https']).optional(), port: z.number().int().optional(), pathPrefix: z.string().optional() });
@@ -96,7 +97,7 @@ export function registerActions(e: Engine) {
   e.define({
     name: 'task.get', tool: 'agent', effect: 'read', schema: none,
     description: 'Read the control mode, limits, usage, whether the tester has taken over, and the last hand-back note.',
-    run: (e) => ({ result: { ...e.task, confirmChanges: e.confirmChanges, lastHandBack: e.store.kvGet('lastHandBack', null) } }),
+    run: (e) => ({ result: { ...e.task, confirmChanges: e.confirmChanges, depth: e.depth, lastHandBack: e.store.kvGet('lastHandBack', null) } }),
   });
   e.define({
     name: 'task.setMode', tool: 'agent', effect: 'control',
@@ -108,6 +109,11 @@ export function registerActions(e: Engine) {
       e.task = { ...t, mode: p.mode };
       return { detail: `${t.mode} -> ${p.mode}` };
     },
+  });
+  e.define({
+    name: 'task.setDepth', tool: 'agent', effect: 'control', schema: z.object({ depth: z.enum(['quick', 'thorough']) }),
+    description: 'How far the agent goes before it reports: "thorough" covers every endpoint and parameter it can find, "quick" covers the main flows.',
+    run: (e, p) => { e.store.kvSet('depth', p.depth); e.changed('task'); return { detail: p.depth }; },
   });
   e.define({
     name: 'task.setConfirmChanges', tool: 'agent', effect: 'control', schema: z.object({ on: z.boolean() }),
@@ -185,7 +191,7 @@ export function registerActions(e: Engine) {
   e.define({
     name: 'sitemap.get', tool: 'sitemap', effect: 'read', schema: none,
     description: 'Every host and path seen so far, with methods, statuses and request counts.',
-    run: (e) => ({ result: e.store.siteMap() }),
+    run: (e) => ({ result: e.store.siteMap().map((r) => ({ ...r, certificate: r.scheme === 'https' ? e.certificates[`${r.host}:${r.port}`] ?? null : null, inScope: inScope(e.scope, `${r.scheme}://${r.host}:${r.port}${r.path}`) })) }),
   });
 
   // ---------------------------------------------------------------- Request Sender
@@ -396,7 +402,7 @@ export function registerActions(e: Engine) {
   e.define({
     name: 'access.adoptSession', tool: 'access', effect: 'draft',
     schema: z.object({
-      name: z.string().regex(/^[\w -]{1,40}$/).describe('The test user to create or update, such as "User A".'),
+      name: z.string().min(1).max(60).transform((s) => s.replace(/[^\w -]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40) || 'User').describe('The test user to create or update, such as "erin". Letters, digits, spaces and dashes.'),
       requestId: z.number().int().describe('A recorded request that was sent as this user. Its cookies and authorization headers become the user\'s session.'),
       markers: z.array(z.string().min(3)).max(10).optional().describe('Strings only this user owns, such as their email, as seen in their own responses. A finding is confirmed when the other user receives one.'),
     }),
@@ -408,7 +414,7 @@ export function registerActions(e: Engine) {
       if (!Object.keys(auth).length) throw new BlockedError(`Request ${p.requestId} carries no cookie or authorization header, so there is no session to adopt.`);
       const ids = { ...e.identities } as Record<string, Identity>;
       const prev = ids[p.name] ?? { markers: [], auth: {} };
-      ids[p.name] = { markers: p.markers ?? prev.markers, auth: { ...prev.auth, [r.host]: auth } };
+      ids[p.name] = { markers: p.markers ?? prev.markers, auth: { ...prev.auth, [hostKey(r)]: auth } };
       return { result: { name: p.name, host: r.host, headers: Object.keys(auth), markers: ids[p.name].markers }, undo: kvSetting(e, 'identities', ids, 'access'), detail: `${p.name} from request ${p.requestId}` };
     },
   });
@@ -430,7 +436,7 @@ export function registerActions(e: Engine) {
         if (!safe && !p.includeUnsafe) continue;
         if (s.mime && /^(image|font|video|audio)\/|css|javascript/.test(s.mime)) continue;
         const ids = findObjectIds(e.store.getRequest(s.id)!);
-        out.push({ id: s.id, method: s.method, host: s.host, path: s.path, status: s.status, mime: s.mime, changesData: !safe, objectIds: ids });
+        out.push({ id: s.id, method: s.method, scheme: s.scheme, host: s.host, port: s.port, path: s.path, status: s.status, mime: s.mime, changesData: !safe, objectIds: ids });
         if (out.length >= p.limit) break;
       }
       // Requests that name an object come first.
@@ -442,29 +448,43 @@ export function registerActions(e: Engine) {
     requestIds: z.array(z.number().int()).min(1).max(500), owner: z.string(), other: z.string(),
     includeUnsafe: z.boolean().default(false).describe('Also replay requests that may change data. Each replay can alter or delete real records.'),
   });
-  const replayable = (e: Engine, p: z.infer<typeof runSchema>) =>
-    p.requestIds.map((id) => e.store.getRequest(id)).filter((r): r is RequestRecord => !!r && (p.includeUnsafe || SAFE_METHODS.has(r.method)));
+  /** A GraphQL query sent by POST only reads. A mutation, or anything else sent by POST, may change data. */
+  const readOnly = (r: RequestRecord) => {
+    if (SAFE_METHODS.has(r.method)) return true;
+    if (r.method !== 'POST' || !/graphql/i.test(r.path)) return false;
+    try { const q = String(JSON.parse(r.reqBody.toString('utf8')).query ?? ''); return !!q && !/\b(mutation|subscription)\b/i.test(q); } catch { return false; }
+  };
+  const replayable = (e: Engine, p: z.infer<typeof runSchema>, agent = false) => {
+    const all = p.requestIds.map((id) => e.store.getRequest(id)).filter((r): r is RequestRecord => !!r && (p.includeUnsafe || readOnly(r)));
+    // Each request is sent three times. An agent near its limit replays as many as fit, not none.
+    const lim = e.task.limits;
+    const fit = agent && lim ? Math.floor((lim.maxRequests - e.task.used.requests) / 3) : all.length;
+    return fit >= 1 ? all.slice(0, fit) : all;
+  };
+  const hostKey = (r: { host: string; port: number }) => `${r.host}:${r.port}`;
+  const where = (r: RequestRecord) => `${r.method} ${r.host}${(r.scheme === 'https' ? 443 : 80) === r.port ? '' : `:${r.port}`}`;
   e.define({
     name: 'access.run', tool: 'access', effect: 'network', schema: runSchema,
     description: 'Replay each request three ways: as the owner, as the other user and signed out. Fixed rules compare the responses. A finding is confirmed only when the other user receives data holding one of the owner\'s markers. Read requests only, unless includeUnsafe is set.',
-    targets: (e, p) => replayable(e, p).flatMap((r) => { const t = { url: urlOfRecord(r), method: r.method }; return [t, t, t]; }),
+    targets: (e, p, agent) => replayable(e, p, agent).flatMap((r) => { const t = { url: urlOfRecord(r), method: r.method }; return [t, t, t]; }),
     run: async (e, p, actor, reason, ctx) => {
       const ids = e.identities;
       const owner = ids[p.owner], other = ids[p.other];
       if (!owner) throw new Error(`No test user "${p.owner}"`);
       if (!other) throw new Error(`No test user "${p.other}"`);
       const results: { requestId: number; method: string; url: string; verdict: Verdict; reasons: string[]; sends: Record<string, number>; findingId?: number }[] = [];
-      const records = replayable(e, p);
-      const skipped = p.requestIds.length - records.length;
+      const records = replayable(e, p, actor.kind === 'agent');
+      const leftForLimit = replayable(e, p).length - records.length;
+      const skipped = p.requestIds.length - records.length - leftForLimit;
       for (const rec of records) {
         const target = { scheme: rec.scheme as 'http' | 'https', host: rec.host, port: rec.port };
         const url = urlOfRecord(rec);
-        const otherAuth = other.auth[rec.host];
+        const otherAuth = other.auth[hostKey(rec)] ?? other.auth[rec.host];
         if (!otherAuth) {
           results.push({ requestId: rec.id, method: rec.method, url, verdict: 'skipped', reasons: [`${p.other} has not signed in to ${rec.host} through the proxy.`], sends: {} });
           continue;
         }
-        const ownerAuth = owner.auth[rec.host] ?? authHeadersOf(rec.reqHeaders);
+        const ownerAuth = owner.auth[hostKey(rec)] ?? owner.auth[rec.host] ?? authHeadersOf(rec.reqHeaders);
         const go = (auth: Record<string, string> | null, identity: string) =>
           e.send(actor, { target, bytes: buildReplay(rec, auth), source: 'access', reason: reason ?? 'Access Tester replay', identity, leadId: ctx.leadId });
         const a = await go(ownerAuth, p.owner);
@@ -474,11 +494,21 @@ export function registerActions(e: Engine) {
         const sends = { owner: a.id, other: b.id, signedOut: anon.id };
         const row: (typeof results)[number] = { requestId: rec.id, method: rec.method, url, verdict: j.verdict, reasons: j.reasons, sends };
         if (j.verdict === 'confirmed' || j.verdict === 'needs_review') {
+          // One finding per endpoint: order 3301 and order 3302 are the same problem, shown once with both listed.
+          const endpoint = `${where(rec)}${endpointOf(rec.path.split('?')[0])}`;
+          const same = e.store.listFindings().find((f) => f.kind === 'idor' && f.status === j.verdict && (f.evidence as { endpoint?: string }).endpoint === endpoint);
+          if (same) {
+            const ev = same.evidence as { also?: string[] };
+            if (!(ev.also ?? []).includes(url) && !same.title.endsWith(rec.path.split('?')[0])) e.store.setFindingEvidence(same.id, { ...ev, also: [...(ev.also ?? []), url].slice(0, 50) });
+            row.findingId = same.id;
+            results.push(row);
+            continue;
+          }
           row.findingId = e.store.addFinding({
             author: actorLabel(actor), kind: 'idor',
-            title: `${j.verdict === 'confirmed' ? 'Broken access control' : 'Possible broken access control'}: ${rec.method} ${rec.host}${rec.path.split('?')[0]}`,
+            title: `${j.verdict === 'confirmed' ? 'Broken access control' : 'Possible broken access control'}: ${where(rec)}${rec.path.split('?')[0]}`,
             status: j.verdict, proof: j.reasons.join(' '),
-            evidence: { owner: p.owner, other: p.other, sends, markersFound: j.markersFound, similarity: j.similarity, objectIds: findObjectIds(rec) },
+            evidence: { owner: p.owner, other: p.other, sends, markersFound: j.markersFound, similarity: j.similarity, objectIds: findObjectIds(rec), endpoint },
             requestIds: [a.id, b.id, anon.id], leadId: ctx.leadId,
           });
         }
@@ -488,7 +518,7 @@ export function registerActions(e: Engine) {
       e.changed('findings', 'access');
       const count = (v: Verdict) => results.filter((r) => r.verdict === v).length;
       return {
-        result: { results, skippedUnsafe: skipped },
+        result: { results, skippedUnsafe: skipped, ...(leftForLimit ? { notReplayed: `${leftForLimit} left out: the request limit has room for ${records.length} of them (three sends each).` } : {}) },
         detail: `${results.length} replayed: ${count('confirmed')} confirmed, ${count('needs_review')} need review, ${count('enforced')} enforced, ${count('public')} public, ${count('skipped')} skipped`,
       };
     },
@@ -531,15 +561,83 @@ export function registerActions(e: Engine) {
       const body = r.respBody.toString('utf8');
       const hit = params.find(([, v]) => v.length >= 6 && /<[a-zA-Z][^<>]*>/.test(v) && body.includes(v));
       if (!hit) throw new BlockedError(`No parameter of request ${r.id} that contains an HTML tag came back unchanged in the page. Send one whose value includes a tag, such as <script>alert(1)</script>, then try again.`);
-      const where = `${r.method} ${r.host}${r.path.split('?')[0]}`;
       const id = e.store.addFinding({
-        author: actorLabel(actor), kind: 'reflection', title: `Reflected input: ${where} (${hit[0]})`, status: 'confirmed',
+        author: actorLabel(actor), kind: 'reflection', title: `Reflected input: ${where(r)}${r.path.split('?')[0]} (${hit[0]})`, status: 'confirmed',
         proof: `The page returned the value of "${hit[0]}" unchanged, HTML tag included: ${hit[1].slice(0, 120)}`,
         evidence: { labels: ['The request, and the page that echoed it'], markersFound: [hit[1]], param: hit[0] },
         requestIds: [r.id], leadId: ctx.leadId,
       });
+      if (ctx.leadId) e.store.creditRequests(ctx.leadId, [r.id], true);
       e.changed('findings', 'leads');
       return { result: e.store.getFinding(id), detail: `finding ${id}` };
+    },
+  });
+  const EXPOSURES: { title: string; test: (path: string, body: string, sent: string) => string | null }[] = [
+    { title: 'Git repository data served', test: (p, b) => (/\/\.git\//.test(p) && /\[core\]|\[remote |^ref: refs\//m.test(b) ? firstLine(b, /\[remote [^\]]*\]|\[core\]|^ref: .*/m) : null) },
+    { title: 'Environment file served', test: (p, b) => (/\.env(\.|$)/.test(p) && /^[A-Z][A-Z0-9_]{2,}=.+/m.test(b) ? firstLine(b, /^[A-Z][A-Z0-9_]{2,}=/m) : null) },
+    { title: 'Private key served', test: (_p, b) => (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(b) ? 'a private key block' : null) },
+    { title: 'System file read through the application', test: (_p, b) => (/^root:[^:\n]*:0:0:/m.test(b) ? firstLine(b, /^root:[^:\n]*:0:0:.*/m) : null) },
+    { title: 'Database dump served', test: (_p, b) => (/^\s*(INSERT INTO|CREATE TABLE)\s+[`"\w]/im.test(b) ? firstLine(b, /^\s*(INSERT INTO|CREATE TABLE)\s+.*/im) : null) },
+    { title: 'Directory listing served', test: (_p, b) => (/<(title|h1)>\s*Index of \//i.test(b) ? firstLine(b, /Index of \/[^<]*/i) : null) },
+    { title: 'Server status page served', test: (_p, b) => (/Apache Server Status|Active connections: \d+/i.test(b) ? firstLine(b, /Apache Server Status|Active connections: \d+/i) : null) },
+    { title: 'Database error caused by input', test: (_p, b, sent) => (/['"]/.test(sent) && /SQLITE_ERROR|You have an error in your SQL syntax|unterminated quoted string|ORA-\d{5}|SQLSTATE\[|syntax error at or near|Unclosed quotation mark/i.test(b) ? firstLine(b, /.*(SQLITE_ERROR|You have an error in your SQL syntax|unterminated quoted string|ORA-\d{5}|SQLSTATE\[|syntax error at or near|Unclosed quotation mark).*/i) : null) },
+  ];
+  function firstLine(body: string, re: RegExp): string { return (re.exec(body)?.[0] ?? '').trim().slice(0, 160); }
+  e.define({
+    name: 'findings.proveExposure', tool: 'findings', effect: 'draft', schema: z.object({ requestId: z.number().int() }),
+    description: 'Prove, from a request already sent, that the target returned something it should never serve. Fixed rules recognise: Git repository data, an environment file, a private key, /etc/passwd contents (path traversal), a database dump, a directory listing, a server status page, and a database error caused by a quote in your input (the basis of SQL injection). If a rule matches, it creates a confirmed finding on the lead you pass as leadId. If none matches the result says so: report what you saw as evidence instead.',
+    run: (e, p, actor, _reason, ctx) => {
+      const r = e.store.getRequest(p.requestId);
+      if (!r) throw new Error(`No request ${p.requestId}`);
+      if (r.status === null) throw new BlockedError(`Request ${r.id} got no response.`);
+      const body = r.respBody.toString('utf8').slice(0, 400_000);
+      let sent = r.path;
+      try { sent = decodeURIComponent(r.path); } catch { /* keep as sent */ }
+      sent += `\n${r.reqBody.toString('utf8').slice(0, 20_000)}`;
+      const path = r.path.split('?')[0];
+      const sqlError = (x: { title: string }) => x.title.startsWith('Database error');
+      const hit = EXPOSURES.map((x) => ({ x, seen: (r.status! < 400 || sqlError(x)) ? x.test(path, body, sent) : null })).find((h) => h.seen);
+      if (!hit) throw new BlockedError(`None of the fixed rules matched the response to request ${r.id}. Describe what it showed as evidence on the lead instead.`);
+      const id = e.store.addFinding({
+        author: actorLabel(actor), kind: 'exposure', title: `${hit.x.title}: ${where(r)}${path}`, status: 'confirmed',
+        proof: `The response contains: ${hit.seen}`,
+        evidence: { labels: ['The request, and what came back'], markersFound: [hit.seen] },
+        requestIds: [r.id], leadId: ctx.leadId,
+      });
+      if (ctx.leadId) e.store.creditRequests(ctx.leadId, [r.id], true);
+      e.changed('findings', 'leads');
+      return { result: e.store.getFinding(id), detail: `finding ${id}` };
+    },
+  });
+  e.define({
+    name: 'findings.confirmByHand', tool: 'findings', effect: 'setting', testerOnly: true,
+    schema: z.object({ leadId: z.number().int(), note: z.string().max(1000).default('') }),
+    description: 'The tester confirms a lead themself, after checking the evidence. Tester only. The finding is marked as confirmed by the tester, apart from findings a fixed rule proved.',
+    run: (e, p, _actor, _reason) => {
+      const lead = e.store.getLead(p.leadId);
+      if (!lead) throw new Error(`No lead ${p.leadId}`);
+      const requests = e.store.listRequests({ leadId: lead.id, limit: 6 }).map((r) => r.id).reverse();
+      if (!requests.length) throw new BlockedError('No request has been sent for this lead yet, so there is nothing to confirm.');
+      const id = e.store.addFinding({
+        author: 'tester', kind: 'by-hand', title: `${lead.title}${lead.endpoint ? `: ${lead.endpoint}` : ''}`, status: 'confirmed',
+        proof: p.note.trim() || lead.claim || 'Checked by the tester.',
+        evidence: { byTester: true, labels: requests.map((rid) => `Request ${rid}`), markersFound: [] },
+        requestIds: requests, leadId: lead.id,
+      });
+      e.changed('findings', 'leads');
+      return { result: e.store.getFinding(id), detail: `finding ${id}` };
+    },
+  });
+  e.define({
+    name: 'findings.withdraw', tool: 'findings', effect: 'setting', testerOnly: true, schema: z.object({ id: z.number().int() }),
+    description: 'Take back a confirmation the tester made by hand. Tester only. Findings a fixed rule proved cannot be withdrawn.',
+    run: (e, p) => {
+      const f = e.store.getFinding(p.id);
+      if (!f) throw new Error(`No finding ${p.id}`);
+      if (f.kind !== 'by-hand') throw new BlockedError('Only a confirmation you made by hand can be taken back.');
+      e.store.removeFinding(p.id);
+      e.changed('findings', 'leads');
+      return { detail: `finding ${p.id}` };
     },
   });
   e.define({
@@ -565,6 +663,17 @@ export function registerActions(e: Engine) {
       for (const op of p.ops) { cur = transform(cur, op); steps.push({ op, output: cur }); }
       return { result: { output: cur, steps } };
     },
+  });
+  e.define({
+    name: 'decoder.makeJwt', tool: 'decoder', effect: 'read',
+    schema: z.object({
+      payload: z.record(z.string(), z.unknown()).describe('The claims, such as {"sub":"gina","role":"owner"}.'),
+      alg: z.enum(['none', 'HS256', 'HS384', 'HS512']).default('none'),
+      key: z.string().default('').describe('The signing key to try, for HS algorithms, such as "secret".'),
+      header: z.record(z.string(), z.unknown()).default({}),
+    }),
+    description: 'Build a JWT to test how a target checks tokens: unsigned (alg "none"), or signed with a key you guess. Read the claims of a token you were given with decoder_transform jwt-decode; its header and payload are shown to you, only its signature is hidden. Sending a token you built is a normal request.',
+    run: (_e, p) => ({ result: { token: makeJwt(p.payload, p.alg, p.key, p.header) } }),
   });
   e.define({
     name: 'decoder.peel', tool: 'decoder', effect: 'read', schema: z.object({ input: z.string() }),

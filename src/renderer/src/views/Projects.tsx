@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { app, toast, useLive } from '../api';
 
-interface Project { id: string; name: string | null; target: string | null; lastOpened: number; current: boolean }
+interface Project { createdAt: number; id: string; name: string | null; target: string | null; lastOpened: number; current: boolean }
 
 const ago = (ts: number) => {
   const m = Math.round((Date.now() - ts) / 60000);
@@ -11,14 +11,21 @@ const ago = (ts: number) => {
   const d = Math.round(m / 1440);
   return d < 30 ? `${d} day${d === 1 ? '' : 's'} ago` : new Date(ts).toLocaleDateString();
 };
-export const projectTitle = (p: { name: string | null; target: string | null }) => p.name ?? p.target ?? 'New project';
+export const projectTitle = (p: { name: string | null; target: string | null; n?: number }) => `${p.name ?? p.target ?? 'New project'}${p.n && p.n > 1 ? ` (${p.n})` : ''}`;
+/** Numbers projects that would otherwise show the same title, oldest first. */
+const numbered = <T extends { id: string; name: string | null; target: string | null; createdAt: number }>(ps: T[]): (T & { n: number })[] => {
+  const seen = new Map<string, number>();
+  const order = new Map([...ps].sort((a, b) => a.createdAt - b.createdAt).map((p) => { const k = projectTitle(p); seen.set(k, (seen.get(k) ?? 0) + 1); return [p.id, seen.get(k)!] as const; }));
+  return ps.map((p) => ({ ...p, n: order.get(p.id)! }));
+};
 
 /**
  * The project switcher in the header. One project is open at a time: opening another stops the agent here
  * and shows the other project as it was left.
  */
 export function ProjectMenu({ proxyDown, agentRunning, onScope }: { proxyDown: boolean; agentRunning: boolean; onScope: () => void }) {
-  const [projects] = useLive<Project[]>(() => app('projects.list'), ['projects', 'scope', 'source']);
+  const [raw] = useLive<Project[]>(() => app('projects.list'), ['projects', 'scope', 'source']);
+  const projects = raw ? numbered(raw) : raw;
   const [open, setOpen] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [name, setName] = useState('');

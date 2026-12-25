@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { act, time, useLive } from '../api';
+import { act, hostOf, time, useLive } from '../api';
 import type { ViewProps } from '../App';
 import { Author, HttpText, Pane, Status } from './shared';
 
@@ -48,7 +48,7 @@ export function TrafficView({ nav, go }: ViewProps) {
                 <tr key={r.id} className={r.id === selected ? 'sel' : ''} onClick={() => setSelected(r.id)}>
                   <td className="muted">{r.id}</td><td className="muted">{time(r.ts)}</td>
                   <td><Author author={r.author} reason={r.reason} /></td><td className="muted">{r.identity ?? ''}</td>
-                  <td>{r.method}</td><td>{r.host}</td><td className="path" title={r.path}>{r.path}</td>
+                  <td>{r.method}</td><td>{hostOf(r)}</td><td className="path" title={r.path}>{r.path}</td>
                   <td><Status code={r.status} error={r.error} /></td><td className="muted">{r.respLength ?? ''}</td><td className="muted">{r.durationMs ?? ''}</td>
                 </tr>
               ))}

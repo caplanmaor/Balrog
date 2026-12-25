@@ -77,6 +77,12 @@ export function SettingsView(_p: ViewProps) {
               <option value="manual">Reads only</option>
             </select>
           </label>
+          <label>How far it goes
+            <select value={task?.depth ?? 'thorough'} onChange={(e) => act('task.setDepth', { depth: e.target.value }).catch(() => {})}>
+              <option value="thorough">Thorough: every endpoint and parameter</option>
+              <option value="quick">Quick pass: main flows only</option>
+            </select>
+          </label>
           <label className="check" style={{ alignSelf: 'flex-end' }}><input type="checkbox" checked={!!task?.confirmChanges} onChange={(e) => act('task.setConfirmChanges', { on: e.target.checked }).catch(() => {})} /> Ask me before requests that may change data (POST, PUT, DELETE...)</label>
         </div>
         <div className="row">
